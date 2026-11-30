@@ -22,6 +22,11 @@ sealed class WindowsClipboard : IClipboardAccess
     public void Write(DataObject data) => Clipboard.SetDataObject(data, true, 4, 20);
 }
 
+sealed class ClipboardTimeline
+{
+    public long Clock;
+    public (long Clock, Guid Id) Current;
+}
 sealed class SharedClipboard : IDisposable
 {
     const string Marker = "DeskLink.SharedItem";
@@ -50,8 +55,12 @@ sealed class SharedClipboard : IDisposable
     readonly SemaphoreSlim fileSender = new(1);
     public List<HistoryItem> History { get; } = [];
     public Func<Guid, string?>? TakeDropDestination { get; set; }
-    long clock;
-    (long Clock, Guid Id) current;
+    internal ClipboardTimeline Timeline { get; set; } = new();
+    long clock { get => Timeline.Clock; set => Timeline.Clock = value; }
+    (long Clock,Guid Id) current { get => Timeline.Current; set => Timeline.Current = value; }
+    public Action<Clip>? PublishClip { get; set; }
+    public Action? SupersedeCopies { get; set; }
+    public Action<string[],Clip,bool>? PublishCopiedFiles { get; set; }
     volatile bool disposed;
     volatile bool clipboardEnabled = true, filesEnabled = true;
     CancellationTokenSource fileTransfers, clipboardTransfers;
@@ -111,11 +120,8 @@ sealed class SharedClipboard : IDisposable
             _ => true
         };
     }
-    public void Observe()
+    public void CancelAutomatic()
     {
-        if (disposed || !clipboardEnabled) return;
-        var data = system.Read();
-        if (data == null || data.GetDataPresent(Marker, false)) return;
         // An earlier copy still crossing is no longer what a paste would produce.
         foreach (var earlier in outgoing.Values)
             if (earlier.Automatic)
@@ -123,6 +129,13 @@ sealed class SharedClipboard : IDisposable
                 earlier.Superseded = true;
                 try { earlier.Cancel.Cancel(); } catch (ObjectDisposedException) { }
             }
+    }
+    public void Observe()
+    {
+        if (disposed || !clipboardEnabled) return;
+        var data = system.Read();
+        if (data == null || data.GetDataPresent(Marker, false)) return;
+        if (SupersedeCopies == null) CancelAutomatic(); else SupersedeCopies();
         if (data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing", false) ||
             Disabled(data, "CanIncludeInClipboardHistory") || Disabled(data, "CanUploadToCloudClipboard"))
         { current = (++clock, Guid.Empty); return; }
@@ -142,7 +155,7 @@ sealed class SharedClipboard : IDisposable
         }
         if (item == null) { current = (++clock, Guid.Empty); return; }
         Remember(new(item)); current = (item.Clock, item.Id);
-        peer.Send(Kind.Clip, item);
+        Publish(item);
     }
     // Compressing a large screenshot takes hundreds of milliseconds. Doing it on the
     // UI thread would hold up the input hooks and every incoming frame for that long.
@@ -162,7 +175,7 @@ sealed class SharedClipboard : IDisposable
             if (png == null || disposed || !clipboardEnabled) return;
             var item = new Clip(id, stamp, Environment.MachineName, "image", $"Image {size.Width} × {size.Height}", Image: png);
             Remember(new(item));
-            peer.Send(Kind.Clip, item);
+            Publish(item);
         }
         catch (ExternalException ex) { if (!disposed) status($"Could not share the copied image. {ex.Message}"); }
     }
@@ -171,14 +184,24 @@ sealed class SharedClipboard : IDisposable
         long total = 0;
         try { foreach (var path in paths) if (File.Exists(path)) total += new FileInfo(path).Length; }
         catch (Exception ex) when (StorageFailure(ex)) { total = 0; }
-        if (total <= AutoSendLimit) { SendFiles(paths, fromClipboard: true, automatic: true); return; }
+        if (total <= AutoSendLimit) { ShareCopies(paths,true); return; }
         if (!filesEnabled) return;
         string label = paths.Length == 1 ? Path.GetFileName(paths[0]) : $"{paths.Length} files";
         var clip = New("files", label);
         Remember(new(clip, paths)); current = (clip.Clock, clip.Id);
         status($"{label} ({total / 1073741824d:F1} GiB) is too large to copy across automatically. Double-click it in the clipboard history to send it.");
     }
-    public async void SendFiles(string[] paths, Guid? drop = null, bool fromClipboard = false, bool automatic = false)
+    void Publish(Clip clip)
+    {
+        if (PublishClip != null) PublishClip(clip); else peer.Send(Kind.Clip,clip);
+    }
+    void ShareCopies(string[] paths,bool automatic)
+    {
+        var clip = New("files",paths.Length == 1 ? Path.GetFileName(paths[0]) : $"{paths.Length} files");
+        if (PublishCopiedFiles != null) PublishCopiedFiles(paths,clip,automatic);
+        else SendFiles(paths,fromClipboard:true,automatic:automatic,copy:clip);
+    }
+    public async void SendFiles(string[] paths, Guid? drop = null, bool fromClipboard = false, bool automatic = false, Clip? copy = null)
     {
         if (disposed || !filesEnabled || (fromClipboard && !clipboardEnabled)) return;
         var feature = (fromClipboard ? clipboardTransfers : fileTransfers).Token;
@@ -188,7 +211,7 @@ sealed class SharedClipboard : IDisposable
         {
             if (paths.Length is < 1 or > 128 || paths.Any(p => !File.Exists(p))) throw new IOException("Select up to 128 individual files.");
             var items = paths.Select(p => new FileItem(Path.GetFileName(p), new FileInfo(p).Length)).ToArray();
-            var clip = New("files", items.Length == 1 ? items[0].Name : $"{items.Length} files");
+            var clip = copy ?? New("files", items.Length == 1 ? items[0].Name : $"{items.Length} files");
             var offer = new FileOffer(clip, items, drop, fromClipboard);
             IncomingFiles.Validate(offer);
             if (clipboardEnabled) { Remember(new(clip, paths)); if (drop == null) current = (clip.Clock, clip.Id); }
@@ -288,9 +311,9 @@ sealed class SharedClipboard : IDisposable
     public void Select(HistoryItem item)
     {
         if (!clipboardEnabled || disposed) return;
-        if (item.Paths is { } paths) { if (filesEnabled) { Write(item); SendFiles(paths, fromClipboard: true); } return; }
+        if (item.Paths is { } paths) { if (filesEnabled) { Write(item); ShareCopies(paths,false); } return; }
         var selected = item.Clip with { Clock = ++clock, Id = Guid.NewGuid(), Origin = Environment.MachineName };
-        Accept(new(selected)); peer.Send(Kind.Clip, selected);
+        Accept(new(selected)); Publish(selected);
     }
     void Write(HistoryItem item)
     {

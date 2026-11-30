@@ -21,7 +21,7 @@ static class PeerFirewall
             string.Equals(Interfaces, "All", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(Service);
     }
 
-    internal sealed record Rules(Rule? Tcp, Rule? Udp, Rule? Screens = null)
+    internal sealed record Rules(Rule? Tcp, Rule? Udp, Rule? Screens = null, Rule? GroupDiscovery = null)
     {
         public bool Match(string program, IPAddress peer) => Tcp?.Matches(program, peer, 6, Invitation.Port) == true &&
             Udp?.Matches(program, peer, 17, NearbyComputers.Port) == true;
@@ -105,7 +105,8 @@ static class PeerFirewall
                 }
                 return new Rules(ReadRule($"{productName} from paired PC (TCP {Invitation.Port})"),
                     ReadRule($"{productName} from paired PC (UDP {NearbyComputers.Port})"),
-                    ReadRule($"{productName} screen peers (TCP {ScreenPeers.Port})"));
+                    ReadRule($"{productName} screen peers (TCP {ScreenPeers.Port})"),
+                    ReadRule($"{productName} computers (UDP {NearbyComputers.Port})"));
             }
             finally { Marshal.ReleaseComObject(rules); }
         }
@@ -129,17 +130,21 @@ static class PeerFirewall
 
     public static async Task EnsureScreens(string program, IPAddress[] addresses)
     {
-        bool Matches(Rule? rule) => addresses.Length == 0 ? rule == null : rule?.Matches(program, addresses, 6, ScreenPeers.Port) == true;
+        bool Matches(Rules rules) => addresses.Length == 0 ? rules.Screens == null && rules.GroupDiscovery == null :
+            rules.Screens?.Matches(program, addresses, 6, ScreenPeers.Port) == true &&
+            rules.GroupDiscovery?.Matches(program, addresses, 17, NearbyComputers.Port) == true;
         if (addresses.Length > 16 || addresses.Any(a => ParsePeer(a.ToString()) == null))
             throw new ArgumentException("Choose up to 16 individual peer IPv4 addresses.");
-        if (Matches((await Task.Run(Read)).Screens)) return;
+        bool Legacy(Rules rules) => new[]{rules.Tcp,rules.Udp}.Any(r => string.Equals(r?.Program,program,StringComparison.OrdinalIgnoreCase));
+        var before = await Task.Run(Read);
+        if (Matches(before) && !Legacy(before)) return;
         using var source = typeof(PeerFirewall).Assembly.GetManifestResourceStream("DeskPortal.PeerFirewall.ps1")!;
         using var reader = new StreamReader(source);
         string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(program));
         string ips = string.Join(",", addresses.Select(a => $"'{a}'"));
         await RunElevated($"$program = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\n" +
-            $"$peerIp = @({ips})\n$screenOnly = $true\n$tcpPort = {ScreenPeers.Port}\n" + reader.ReadToEnd());
-        if (!Matches((await Task.Run(Read)).Screens))
+            $"$peerIp = @({ips})\n$screenOnly = $true\n$tcpPort = {ScreenPeers.Port}\n$udpPort = {NearbyComputers.Port}\n" + reader.ReadToEnd());
+        if (!Matches(await Task.Run(Read)))
             throw new InvalidOperationException("Windows Firewall could not verify the screen peer rule.");
     }
 

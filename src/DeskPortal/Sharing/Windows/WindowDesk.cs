@@ -103,6 +103,17 @@ sealed class WindowDesk : IDisposable
     long lastTime;
     long nextDialogCheck;
     public bool Dragging => drag != null;
+    public bool OwnsView(StreamWindow view) => views.GetValueOrDefault(view.Id) == view;
+    public bool MovePressTo(WindowDesk next)
+    {
+        if (ReferenceEquals(this,next)) return true;
+        if (drag?.View != null || drag?.Source != null) return false;
+        DiscardPreparation();
+        drag?.ReleaseZOrder(guard);
+        next.captionPress = captionPress; next.clientPress = clientPress; next.drag = drag;
+        captionPress = clientPress = drag = null;
+        return true;
+    }
     StreamOptions streamOptions = new();
     public TileMode Tiling { get; set; }
     public WindowPerformance[] SamplePerformance(long now)
@@ -140,8 +151,10 @@ sealed class WindowDesk : IDisposable
         if (pending?.Source is { } source) Restore(source.Id);
         if (pending?.View is { } view) { view.FinishDrag(); peer.Send(Kind.ClearHomePreview, view.Id); }
     }
-    public WindowDesk(Control ui, Peer peer, DeskLayout layout, Action<string> status)
+    readonly DesktopAvailability? desktop;
+    public WindowDesk(Control ui, Peer peer, DeskLayout layout, Action<string> status, DesktopAvailability? desktop = null)
     {
+        this.desktop = desktop;
         this.ui = ui; this.peer = peer; this.layout = layout; this.status = status;
         // Record a frame the network or the peer held up, with what Windows knows about the connections then.
         peer.SlowFrame = (id, stage, ticks) =>
@@ -715,6 +728,8 @@ sealed class WindowDesk : IDisposable
     public async Task Input(WindowEvent e, long receivedAt = 0)
     {
         if (!sources.TryGetValue(e.Id, out var s) || !s.Dropped || !Win.IsWindow(s.Hwnd)) return;
+        desktop?.RemoteActivity();
+        if (desktop?.Blocked == true) return;
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         if (receivedAt != 0) s.Stream?.Meter.ObserveStage("Input dispatch", start - receivedAt);
         if (e.Message == Win.LeftUp && receivedAt != 0) StallLog.Stage("click arrival to input handler", receivedAt);

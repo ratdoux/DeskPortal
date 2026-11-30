@@ -16,7 +16,7 @@ enum Kind : byte
     ResizeWindow, WindowResized, FrameConsumed, TransferSharingChanged, TimedPing, TimedPong, TransferSharingAck,
     // Sent only to a peer whose hello advertises it. An earlier build rejects an unknown kind.
     ViewVisibility, ScreenLayout, MonitorRequest, MonitorClose, MonitorFrame, MonitorInput, MonitorRelease, MonitorPicker,
-    MonitorPolicy, MonitorVisibility, WindowIcon
+    MonitorPolicy, MonitorVisibility, WindowIcon, IntroduceComputer, GroupLayout, RequestGroupLayout
 }
 record Packet(Kind Kind, byte[] Data)
 {
@@ -38,7 +38,7 @@ record Packet(Kind Kind, byte[] Data)
 record DeskHello(int Version, string Name, int Width, int Height, bool PeerRight, Sharing Features, int VideoDecoders = 0,
     bool CaptionUpdates = false, bool LatencyProbe = false, bool ViewVisibility = false,
     DisplayInfo[]? Displays = null, Guid LayoutNode = default, bool Organizer = false, ScreenPlan? SavedLayout = null, bool MonitorProjection = false,
-    bool WindowIcons = false);
+    bool WindowIcons = false, bool PointerOnly = false, bool FullSharing = false);
 record ScreenLayoutChange(long Revision, ScreenPlan Plan);
 record ViewVisibility(Guid Id, bool Visible);
 record SharingUpdate(long Revision, Sharing Features);
@@ -139,6 +139,8 @@ sealed class Peer : IDisposable
     }
     public CancellationToken Token => stop.Token;
     public IPAddress? RemoteAddress { get; }
+    public Guid ConfirmedDevice { get; internal set; }
+    public IPAddress? LocalAddress => (primary.Socket.Client.LocalEndPoint as IPEndPoint)?.Address;
     public Peer(TcpClient client, SslStream stream, SessionLink? video = null, SessionLink? transfer = null)
     {
         RemoteAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;

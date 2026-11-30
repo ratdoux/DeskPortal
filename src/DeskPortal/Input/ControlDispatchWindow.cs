@@ -15,8 +15,6 @@ sealed class ControlDispatchWindow : NativeWindow, IDisposable
     bool dispatching;
     int pendingNotifications;
     ControlMessage? pendingPointer;
-    [DllImport("user32.dll", EntryPoint = "SendNotifyMessageW")]
-    static extern bool SendNotifyMessage(nint hwnd, int message, nint wParam, nint lParam);
 
     public ControlDispatchWindow() => CreateHandle(new CreateParams { Parent = new IntPtr(-3) }); // HWND_MESSAGE
 
@@ -34,7 +32,7 @@ sealed class ControlDispatchWindow : NativeWindow, IDisposable
             // A sent message can run inside another Windows input callback. Reserve
             // it for the press whose release must get through native caption tracking.
             bool signaled = Handle != 0 && (TrackingOwnPress && !OnOwnerThread
-                ? SendNotifyMessage(Handle, DispatchMessage, 0, 0) : Win.PostMessage(Handle, DispatchMessage, 0, 0));
+                ? Win.SendNotifyMessage(Handle, DispatchMessage, 0, 0) : Win.PostMessage(Handle, DispatchMessage, 0, 0));
             if (!signaled)
                 throw new InvalidOperationException("The input window is unavailable.");
             work.Enqueue(action);

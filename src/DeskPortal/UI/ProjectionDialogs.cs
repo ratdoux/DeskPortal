@@ -45,19 +45,19 @@ sealed class MonitorPicker : Form
 
 sealed class ScreenPeerDialog : Form
 {
-    readonly ListBox list = new() { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "Allowed screen peers" };
+    readonly ListBox list = new() { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "Allowed computers" };
     readonly TextBox address = new() { Width = 180, PlaceholderText = "Peer IPv4 address", AccessibleName = "Peer IPv4 address" };
-    readonly BlockButton add = new() { Text = "Allow IP" }, pair = new() { Text = "Pair" }, remove = new() { Text = "Forget" };
+    readonly BlockButton add = new() { Text = "Allow IP" }, pair = new() { Text = "Connect" }, remove = new() { Text = "Forget" };
     readonly ScreenPeers peers;
     sealed record Row(IPAddress Address, string State) { public override string ToString() => $"{Address}   ·   {State}"; }
     public ScreenPeerDialog(ScreenPeers peers, DeskAppearance appearance)
     {
         this.peers = peers;
-        Text = "Screen peers"; StartPosition = FormStartPosition.CenterParent;
+        Text = "Manage computers"; StartPosition = FormStartPosition.CenterParent;
         Font = new Font("Segoe UI", 10); ClientSize = new(455, 300); MinimumSize = new(390, 300);
         var page = DeskStyle.Column(Tone.Canvas, 14); page.ColumnStyles.Add(new(SizeType.Percent, 100));
-        DeskStyle.Row(page, DeskStyle.Heading("Additional screen peers"));
-        DeskStyle.Row(page, new Label { AutoSize = true, Dock = DockStyle.Top, Text = "Allow the other PC’s IPv4 address here on both PCs. Choose Pair on one PC and compare the codes." });
+        DeskStyle.Row(page, DeskStyle.Heading("Computers"));
+        DeskStyle.Row(page, new Label { AutoSize = true, Dock = DockStyle.Top, Text = "Allow the other PC’s IPv4 address here on both PCs. Choose Connect on one PC and compare the codes." });
         DeskStyle.Row(page, DeskStyle.LineOf(address, add)); DeskStyle.Row(page, list, true);
         foreach (var b in new[] { add, pair, remove }) DeskStyle.Button(b, b == pair);
         DeskStyle.Row(page, DeskStyle.LineOf(pair, remove)); Controls.Add(page);
@@ -66,7 +66,7 @@ sealed class ScreenPeerDialog : Form
         add.Click += async (_, _) =>
         {
             if (PeerFirewall.ParsePeer(address.Text) is not { } ip) return;
-            if (LocalIPv4.Read(null).Contains(ip)) { MessageBox.Show(this, "Enter the address shown on the other computer.", "Screen peers"); return; }
+            if (LocalIPv4.Read(null).Contains(ip)) { MessageBox.Show(this, "Enter the address shown on the other computer.", "Manage computers"); return; }
             await Change(peers.Addresses.Append(ip).Distinct().ToArray());
         };
         remove.Click += async (_, _) => { if (list.SelectedItem is Row r) await Change(peers.Addresses.Where(ip => !ip.Equals(r.Address)).ToArray()); };
@@ -80,7 +80,7 @@ sealed class ScreenPeerDialog : Form
     async Task Change(IPAddress[] addresses)
     {
         try { await peers.Configure(addresses); if (!IsDisposed) address.Clear(); }
-        catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, ex.Message, "Could not update screen peers"); }
+        catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, ex.Message, "Could not update computers"); }
     }
     void Buttons()
     {
@@ -89,11 +89,11 @@ sealed class ScreenPeerDialog : Form
         var selected = (list.SelectedItem as Row)?.Address;
         remove.Enabled = selected != null && !peers.Configuring;
         pair.Enabled = selected != null && peers.Ready(selected) && !peers.Configuring;
-        pair.Text = selected != null && peers.Busy(selected) ? "Disconnect" : "Pair";
+        pair.Text = selected != null && peers.Busy(selected) ? "Disconnect" : "Connect";
     }
-    public void RefreshPeers()
+    public void RefreshPeers(IPAddress? selected = null)
     {
-        var ip = (list.SelectedItem as Row)?.Address;
+        var ip = selected ?? (list.SelectedItem as Row)?.Address;
         var rows = peers.Addresses.Select(a => new Row(a, peers.State(a))).ToArray();
         list.Items.Clear(); list.Items.AddRange(rows);
         list.SelectedIndex = rows.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(rows, r => r.Address.Equals(ip)));

@@ -92,6 +92,7 @@ static class Win
     [DllImport(User)] public static extern bool GetLastInputInfo(ref LastInput info);
     [DllImport(User)] public static extern short GetAsyncKeyState(int key);
     [DllImport(User)] public static extern bool PostMessage(nint w, uint msg, nint wp, nint lp);
+    [DllImport(User, EntryPoint = "SendNotifyMessageW")] public static extern bool SendNotifyMessage(nint w, uint msg, nint wp, nint lp);
     [DllImport(User)] public static extern nint SendMessageTimeout(nint w, uint msg, nint wp, nint lp, uint flags, uint timeout, out nint result);
     [DllImport(User, EntryPoint = "SendMessageTimeoutW")] static extern nint GetSizingLimits(nint w, uint msg, nint wp, ref MinMaxInfo limits, uint flags, uint timeout, out nint result);
     [DllImport(User)] public static extern void mouse_event(uint flags, uint x, uint y, int wheel, nuint extra);

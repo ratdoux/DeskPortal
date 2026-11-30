@@ -224,8 +224,10 @@ sealed class ScreenArrangement : Control
     }
     public void SetPeer(string? name) { peerName = name ?? "Other PC"; Describe(); Invalidate(); }
     public void SetSide(bool right) { peerRight = right; Describe(); Invalidate(); }
-    public void SetLayout(DeskLayout? value) { map = value; Describe(); Invalidate(); }
-    void Describe() => AccessibleName = map?.Editable == true ? $"{map.Here.Length} displays on this PC and {map.There.Length} on {peerName}" :
+    IReadOnlyDictionary<string,string>? labels;
+    public void SetLayout(DeskLayout? value, IReadOnlyDictionary<string,string>? names = null) { map = value; labels = names; Describe(); Invalidate(); }
+    void Describe() => AccessibleName = labels?.Count > 0 ? $"Screen layout including {string.Join(", ",labels.Values)}" :
+        map?.Editable == true ? $"{map.Here.Length} displays on this PC and {map.There.Length} on {peerName}" :
         $"{peerName} is on the {(peerRight ? "right" : "left")} of this PC";
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -242,7 +244,7 @@ sealed class ScreenArrangement : Control
                     t.Desk.Width*scale,t.Desk.Height*scale));
                 var fill = t.Here ? palette.Primary : palette.Complement;
                 BlockFace.Draw(e.Graphics,box,fill,palette.Ink,LogicalToDeviceUnits(1),0);
-                TextRenderer.DrawText(e.Graphics,t.Here ? Environment.MachineName : peerName,Font,box,palette.OnAccent(fill),
+                TextRenderer.DrawText(e.Graphics,t.Here ? Environment.MachineName : labels?.GetValueOrDefault(t.Display.Id) ?? peerName,Font,box,palette.OnAccent(fill),
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
             return;
@@ -317,7 +319,7 @@ sealed class DeskList : ListBox
         var text = selected ? palette.OnAccent(palette.Complement) : ForeColor;
         var (title, subtitle) = Items[e.Index] switch
         {
-            NearbyComputer pc => (pc.Name, pc.Address.ToString()),
+            ComputerRow pc => (pc.Name, $"{pc.Address} · {pc.Status}"),
             HistoryItem entry => (entry.Clip.Label, entry.Clip.Origin),
             var item => (item?.ToString() ?? "", "")
         };

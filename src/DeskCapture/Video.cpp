@@ -51,6 +51,7 @@ struct Video {
     AVPacket* packet = av_packet_alloc();
     SwsContext* scale = nullptr;
     int64_t pts = 0;
+    int64_t wantedPts = 0;
     GpuColorConverter gpuColor;
     winrt::com_ptr<ID3D11Texture2D> display, staging;
     winrt::com_ptr<ID3D11DeviceContext> immediate;
@@ -236,20 +237,32 @@ extern "C" __declspec(dllexport) int OpenTextureEncoder(const char* name, int w,
     if (source) source->GetDevice(device.put());
     return OpenDeviceEncoder(name, w, h, fps, mbps, pad, device.get(), result);
 }
-static int submit(Video* v, AVFrame* frame, uint8_t** data, int* length) {
-    frame->pts = v->pts++;
-    int err = avcodec_send_frame(v->context, frame);
-    if (err < 0) return err;
+extern "C" __declspec(dllexport) void BeginVideoPicture(Video* v) noexcept { v->wantedPts = v->pts; }
+
+// 0: packet includes the requested picture, 1: no output yet, 2: older output.
+// With back-pressure, hand the queued packet to the viewer and retry the latest
+// capture on the next paced tick. Never discard compressed inter-frame packets.
+static int receivePicture(Video* v, bool accepted, uint8_t** data, int* length) {
+    *data = nullptr; *length = 0;
     av_packet_unref(v->packet);
-    if ((err = avcodec_receive_packet(v->context, v->packet)) < 0) return err;
+    const int received = avcodec_receive_packet(v->context, v->packet);
+    if (received == AVERROR(EAGAIN)) return 1;
+    if (received < 0) return received;
     *data = v->packet->data; *length = v->packet->size;
-    return 0;
+    return !accepted || (v->packet->pts != AV_NOPTS_VALUE && v->packet->pts < v->wantedPts) ? 2 : 0;
+}
+static int submit(Video* v, AVFrame* frame, uint8_t** data, int* length) {
+    frame->pts = v->pts;
+    const int sent = avcodec_send_frame(v->context, frame);
+    if (sent < 0 && sent != AVERROR(EAGAIN)) return sent;
+    if (sent >= 0) ++v->pts;
+    return receivePicture(v, sent >= 0, data, length);
 }
 extern "C" __declspec(dllexport) int EncodeTexture(Video* v, ID3D11Texture2D* source, uint8_t** data, int* length) noexcept {
     try {
         av_frame_unref(v->frame);
         int err = av_hwframe_get_buffer(v->context->hw_frames_ctx, v->frame, 0);
-        if (err < 0) return err;
+        if (err < 0) return err == AVERROR(EAGAIN) ? receivePicture(v,false,data,length) : err;
         if (v->padded) {
             D3D11_BOX picture{0, 0, 0, static_cast<UINT>(v->contentW), static_cast<UINT>(v->contentH), 1};
             v->copier->CopySubresourceRegion(v->padded.get(), 0, 0, 0, 0, source, 0, &picture);
@@ -264,7 +277,7 @@ extern "C" __declspec(dllexport) int EncodeVideo(Video* v, const uint8_t* pixels
     const uint8_t* sources[4] = {pixels};
     int strides[4] = {stride};
     int err = v->convert(sources, strides, w, h, AV_PIX_FMT_BGRA, v->context->width, v->context->height, v->context->pix_fmt, v->pad);
-    if (err < 0) return err;
+    if (err < 0) return err == AVERROR(EAGAIN) ? receivePicture(v,false,data,length) : err;
     return submit(v, v->converted, data, length);
 }
 extern "C" __declspec(dllexport) int OpenVideoDecoder(int id, int hardware, Video** result) {

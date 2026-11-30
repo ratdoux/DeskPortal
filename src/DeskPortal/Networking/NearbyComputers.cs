@@ -12,12 +12,12 @@ sealed record NearbyComputer(Guid Id, string Name, IPAddress Address)
 sealed class NearbyComputers : IDisposable
 {
     public const int Port = 47832;
-    const string Protocol = "DeskLink/2";
+    const string Protocol = "DeskPortal/3";
     readonly UdpClient socket = new(AddressFamily.InterNetwork);
     readonly Dictionary<Guid, (NearbyComputer Computer, long Seen)> peers = [];
     readonly Guid id;
     readonly string name;
-    readonly IPAddress peerAddress;
+    readonly Func<IEnumerable<IPAddress>> addresses;
     public bool Available { get; set; } = true;
     public (Guid Target, Guid Request)? ConnectBack { get; set; }
     public event Action? Changed;
@@ -26,11 +26,12 @@ sealed class NearbyComputers : IDisposable
     public IEnumerable<NearbyComputer> Computers => peers.Values.Select(p => p.Computer)
         .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.Id);
 
-    public NearbyComputers(Guid id, string name, IPAddress peerAddress)
+    public NearbyComputers(Guid id, string name, IPAddress peerAddress) : this(id,name,() => [peerAddress]) { }
+    public NearbyComputers(Guid id, string name, Func<IEnumerable<IPAddress>> addresses)
     {
         this.id = id;
         this.name = name;
-        this.peerAddress = peerAddress;
+        this.addresses = addresses;
         try
         {
             socket.Client.Bind(new IPEndPoint(IPAddress.Any, Port));
@@ -38,7 +39,7 @@ sealed class NearbyComputers : IDisposable
         catch { socket.Dispose(); throw; }
     }
 
-    public static bool ValidName(string name) => name.Length is > 0 and <= 63 &&
+    public static bool ValidName(string? name) => name is { Length: > 0 and <= 63 } &&
         name.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.');
 
     public async Task Run(CancellationToken stop)
@@ -59,7 +60,7 @@ sealed class NearbyComputers : IDisposable
             try { packet = await socket.ReceiveAsync(stop); }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
             { continue; } // Windows reports ICMP port unreachable while the other app is closed.
-            if (!peerAddress.Equals(packet.RemoteEndPoint.Address) || packet.Buffer.Length > 320) continue;
+            if (!addresses().Contains(packet.RemoteEndPoint.Address) || packet.Buffer.Length > 320) continue;
             var fields = Encoding.UTF8.GetString(packet.Buffer).Split('|');
             if (fields.Length is not (4 or 6) || fields[0] != Protocol || !Guid.TryParseExact(fields[1], "N", out var other) ||
                 other == id || other == Guid.Empty || !ValidName(fields[2]) || fields[3] is not ("0" or "1")) continue;
@@ -86,8 +87,9 @@ sealed class NearbyComputers : IDisposable
         {
             var back = ConnectBack is { } request ? $"|{request.Target:N}|{request.Request:N}" : "";
             byte[] data = Encoding.UTF8.GetBytes($"{Protocol}|{id:N}|{name}|{(Available ? 1 : 0)}{back}");
-            try { await socket.SendAsync(data, new IPEndPoint(peerAddress, Port), stop); }
-            catch (SocketException) { /* The peer's network may be temporarily unavailable. */ }
+            foreach (var address in addresses().ToArray())
+                try { await socket.SendAsync(data, new IPEndPoint(address, Port), stop); }
+                catch (SocketException) { /* Other computers can still be online. */ }
             long now = Environment.TickCount64;
             foreach (var key in handled.Where(p => now - p.Value > 30000).Select(p => p.Key).ToArray()) handled.Remove(key);
             var stale = peers.Where(p => now - p.Value.Seen >= 7500).Select(p => p.Key).ToArray();

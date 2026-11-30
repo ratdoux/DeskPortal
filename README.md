@@ -2,21 +2,23 @@
 
 Drag a running window from your Windows laptop onto your desktop PC, use it there, and drag it back. The app keeps running on the computer that opened it. DeskPortal streams that window over your LAN and sends clicks, scrolling, typing and resize requests back to it.
 
-Both computers can share windows at once. One mouse and keyboard can move across the desk, along with clipboard text, images and files. Each monitor gets its own tile, so a laptop can sit between two monitors connected to the same desktop.
+Each computer can share windows with the others at the same time. One mouse and keyboard can move across the desk, along with clipboard text, images and files. Each monitor gets its own tile, so a laptop can sit between two monitors connected to the same desktop.
 
 ## Installation
 
 1. On **both Windows x64 PCs**, run the release asset ending in `-win-x64-Setup.exe`, or extract the portable `-win-x64.zip` and start `DeskPortal.exe`. Both packages include the .NET desktop runtime. [Download the latest release](https://github.com/ratdoux/DeskPortal/releases/latest) · [Installation and updates](INSTALL.md)
-2. Each dashboard shows its own IPv4 address beside **This PC**. Enter the other PC’s address in **Network access** on each machine. Approve the firewall prompt, select the peer under **Nearby computers**, and confirm the matching six-digit code on both PCs. **Quick start** walks you through these steps inside the app.
+2. Each dashboard shows its own IPv4 address beside **This PC**. Enter the other PC’s address in **Manage computers** on each machine. Approve the firewall prompt, select the peer under **Nearby computers**, and confirm the matching six-digit code on both PCs. **Quick start** walks you through these steps inside the app.
 3. Open **Edit screen layout**, arrange the displays, then drag a window’s title bar across a shared edge. **Ctrl+Alt+Home** returns shared windows and reclaims input.
 
 [Using the shared desk](#use-the-shared-desk) · [Streaming settings](#settings) · [Performance](#performance) · [Building from source](#build-and-verify) · [Publishing a release](#publishing-a-release)
 
 ## Screen layout
 
+While mouse sharing is active with a paired PC, DeskPortal asks Windows to keep the computer reachable. The display can turn off, and incoming mouse or keyboard activity wakes it. A visible streamed window or monitor also keeps its source display on until the viewer minimizes or closes it. Turning off mouse sharing or disconnecting the last mouse peer releases the system request. Windows controls locking, explicit sleep, and battery limits on Modern Standby.
+
 The map uses physical pixels and supports displays above, below, beside, or between one another. Offset displays share just the length where their edges touch. The editor checks that every screen is reachable and that tiles do not overlap. The map controls the shared pointer, title-bar drags and file drops while the PCs are paired. Native Windows display settings and application sizes are independent of the map.
 
-Each PC remembers the layout for its peer in the app data folder. After a monitor is connected or removed, pair again to load the current inventory. An incompatible saved layout falls back to a connected arrangement. DeskPortal and DeskStream support the layout editor. Pairing with DeskLink uses its original left/right layout.
+Each PC saves the layout for its connected group. Applying a layout updates the paired computers with the same monitors. After adding or removing a monitor, pair again to load the new inventory.
 
 New installations use `%LOCALAPPDATA%\DeskPortal`. Upgrades continue using the existing DeskStream or DeskLink data folder for settings, layouts, received files and the firewall peer address. On the first DeskPortal launch, approve the Windows prompt to update the existing peer-only rules for the renamed executable.
 
@@ -72,11 +74,13 @@ Click, scroll or type inside the projection to control the source computer. Enab
 
 The three buttons at the top center of a streamed window send it home or tile it on the left or right half of the viewing monitor’s work area. The return button on a whole-monitor projection closes that view.
 
-## Pair additional computers
+## Connect computers
 
-Open **Screen peers…** on both PCs and allow the other PC’s IPv4 address. Choose **Pair** on one PC and approve the matching six-digit code on both. Repeat for each direct connection you want. The screen-peer firewall rule allows only the listed IP addresses on TCP 47833.
+Use **Manage computers** to allow a computer’s IPv4 address. Select its name under **Nearby computers** and choose **Connect**. Compare the six digits on both screens. All updated computers use this same flow for mouse, keyboard, windows, clipboard, files and monitor projection.
 
-You can project monitors from several paired PCs at once. Each pair has its own encrypted connections and sharing permissions. The shared edge, individual window dragging, clipboard and file transfers use the main pair selected under **Nearby computers**. Choose **Disconnect** to end an additional pairing or **Forget** to remove its saved network access.
+When two computers connect to the same PC, it introduces them. Windows may ask to allow the introduced IP through the firewall. Compare the codes on those two computers to complete their direct connection. Each pair then transfers data independently, including after the introducing computer disconnects.
+
+Use **Edit screen layout** to arrange monitors, select a computer before **Send files**, and use **Project screen** to choose a monitor. Clipboard changes go to every connected computer with clipboard sharing enabled. **Disconnect** ends the selected connection. Older projection-only peers require an update for full sharing.
 
 ## Build and verify
 

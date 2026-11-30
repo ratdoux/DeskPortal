@@ -31,6 +31,8 @@ sealed class PointerBridge : IDisposable
     static readonly WheelInjector wheelInjector = new(TimeSpan.FromSeconds(3), StallLog.Write);
     sealed class CursorCover : Form
     {
+        public const int PositionMessage = 0x8248;
+        public Action? PositionRequested;
         public CursorCover()
         {
             FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual;
@@ -40,25 +42,66 @@ sealed class PointerBridge : IDisposable
         protected override CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x08000080; return p; } }
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == PositionMessage) { PositionRequested?.Invoke(); return; }
             if (m.Msg == 0x20) { Win.SetCursor(0); m.Result = 1; return; }
             base.WndProc(ref m);
         }
         public void At(Point point) { Bounds = new Rectangle(point.X - 3, point.Y - 3, 7, 7); Show(); }
     }
     readonly CursorCover cover = new();
-    readonly Peer peer;
-    readonly WindowDesk windows;
-    readonly DeskLayout layout;
-    readonly EdgeFiles files;
+    Peer? peer;
+    WindowDesk? windows;
+    DeskLayout layout;
+    EdgeFiles? files;
+    public ScreenPointerLayout? Screens { get; private set; }
+    DeskLayout Movement => Screens?.Map ?? layout;
+    MonitorChoice? Extra => Screens?.Target(remoteTile) is { } extra && (Screens.Group != true || extra.Session.Desktop == null) ? extra : null;
+    ComputerSession? selected;
+    public ComputerSession? ControlledComputer => remote ? selected : null;
+    void SelectComputer(ComputerSession? next)
+    {
+        if (next == null) return;
+        if (selected != next)
+        {
+            // A press received by a peer still belongs to it after the cursor
+            // crosses home. Deliver its outside drag and button-up to the same link.
+            if (remotePress) return;
+            if (localPress && (files?.Recognized == true || windows?.MovePressTo(next.Windows) == false)) return;
+            if (remote) { ReleaseSentKeys(); peer?.Send(Kind.ReleaseInput,0); }
+            selected = next; peer = next.Peer; windows = next.Windows; files = next.Files; layout = next.Layout;
+        }
+        features = next.Active;
+    }
+    public void UseScreens(ScreenPointerLayout? screens)
+    {
+        if (ReferenceEquals(Screens,screens))
+        {
+            if (selected != null && selected.Active != features)
+            {
+                if (remote) Reclaim();
+                features = selected.Active;
+            }
+            return;
+        }
+        if (remote) Reclaim();
+        if (Screens?.Group == true) { selected = null; peer = null; files = null; windows = null; features = Sharing.None; }
+        Screens = screens;
+        previousLocal = null;
+    }
     readonly Win.Hook mouseHook, keyHook;
-    readonly Action<Point> moveCursor;
+    readonly Action<Point> positionCursor;
+    Point? pendingWarp;
+    bool positionSignaled;
+    long lastParkAttempt;
+    [ThreadStatic] static bool inMouseReport;
+    [ThreadStatic] static bool warping;
     readonly DesktopAvailability? desktop;
     bool displayOff, desktopBlocked, reanchor, allowWakeMove;
     readonly System.Windows.Forms.Timer desktopWatch = new() { Interval = 400 };
     nint mouseHandle, keyHandle;
-    bool remote, remotePress, localPress, warping, receivedDrag;
+    bool remote, remotePress, localPress, receivedDrag;
     Sharing features = Sharing.All;
-    bool MouseEnabled => features.HasFlag(Sharing.Mouse);
+    bool MouseEnabled => peer != null && features.HasFlag(Sharing.Mouse);
     bool FilesEnabled => features.HasFlag(Sharing.Files);
     bool WindowsEnabled => features.HasFlag(Sharing.Windows);
     public void SetSharing(Sharing next)
@@ -67,10 +110,10 @@ sealed class PointerBridge : IDisposable
         if ((features & ~next & (Sharing.Mouse | Sharing.Windows | Sharing.Files)) != 0)
         {
             if ((remote || remotePress) && (!next.HasFlag(Sharing.Mouse) ||
-                (windows.Dragging && !next.HasFlag(Sharing.Windows)) || (files.Recognized && !next.HasFlag(Sharing.Files)))) Reclaim();
+                (windows?.Dragging == true && !next.HasFlag(Sharing.Windows)) || (files?.Recognized == true && !next.HasFlag(Sharing.Files)))) Reclaim();
             if (MouseEnabled && !next.HasFlag(Sharing.Mouse))
             {
-                if (receivedDrag) windows.CancelDrag();
+                if (receivedDrag) windows?.CancelDrag();
                 receivedDrag = false;
                 ReleaseReceived();
             }
@@ -79,6 +122,7 @@ sealed class PointerBridge : IDisposable
     }
     public EdgeActivation Crossing { get; set; }
     public Func<Keys, bool>? RemoteShortcut { get; set; }
+    public Func<Keys, bool>? ScreenShortcut { get; set; }
     readonly HashSet<int> shortcutKeys = [];
     bool CrossingAllowed() => Crossing switch
     {
@@ -92,13 +136,15 @@ sealed class PointerBridge : IDisposable
     readonly HashSet<int> sentKeys = [], receivedKeys = [], receivedButtons = [], receivedExtraButtons = [];
     // Keys this desktop saw go down and has not yet seen released.
     readonly Dictionary<int, (uint Scan, bool Extended)> localKeys = [];
-    public PointerBridge(Peer peer, WindowDesk windows, DeskLayout layout, EdgeFiles files, Action<Point>? moveCursor = null,
+    public PointerBridge(Peer? peer, WindowDesk? windows, DeskLayout layout, EdgeFiles? files, Action<Point>? moveCursor = null,
         DesktopAvailability? desktop = null)
     {
         this.peer = peer; this.windows = windows; this.layout = layout; this.files = files;
+        if (peer == null) features = Sharing.None;
         mouseHook = Mouse;
         keyHook = Key;
-        this.moveCursor = moveCursor ?? Warp;
+        positionCursor = moveCursor ?? Warp;
+        cover.PositionRequested = ApplyPendingPosition;
         this.desktop = desktop;
         if (desktop != null)
         {
@@ -158,10 +204,10 @@ sealed class PointerBridge : IDisposable
         if (blocked || off)
         {
             cover.Hide();
-            if (remote || remotePress) { ReleaseSentKeys(); peer.Send(Kind.ReleaseInput, 0); }
-            if (receivedDrag || windows.CaptionPressed || windows.Dragging) windows.CancelDrag();
-            files.Reset();
-            localKeys.Clear(); shortcutKeys.Clear();
+            if (remote || remotePress) { ReleaseSentKeys(); if (Extra is { } extra) extra.Session.EndPointer(); else peer?.Send(Kind.ReleaseInput, 0); }
+            if (receivedDrag || windows?.CaptionPressed == true || windows?.Dragging == true) windows?.CancelDrag();
+            files?.Reset();
+            heldButtons.Clear(); localKeys.Clear(); shortcutKeys.Clear();
             localPress = remotePress = receivedDrag = false;
         }
         if (!blocked)
@@ -176,24 +222,59 @@ sealed class PointerBridge : IDisposable
         if (code >= 0 && !warping)
         {
             var m = Marshal.PtrToStructure<Win.MouseData>(l);
-            if (RouteMouseReport(m, (int)w)) return 1;
+            Point? before = remote && w == Win.Move && (m.Flags & 1) == 0 && Win.GetCursorPos(out var accepted) ? accepted : null;
+            if (RouteMouseReport(m, (int)w, before)) return 1;
         }
         return Win.CallNextHookEx(0, code, w, l);
     }
-    internal bool RouteMouseReport(Win.MouseData report, int message)
+    internal bool RouteMouseReport(Win.MouseData report, int message, Point? cursorBefore = null)
     {
         // Smooth-wheel drivers can synthesize fractional wheel reports. Only
         // accept those while this mouse controls the peer. Our own injections
         // and lower-integrity injections must never travel back across the link.
         if (report.Extra is Win.Tag or Win.ProjectionTag || (report.Flags & 2) != 0) return false;
-        if ((report.Flags & 1) != 0 && !(remote && MouseEnabled && message is Win.Wheel or Win.HorizontalWheel)) return false;
-        return Physical(report.Point, message, (short)(report.Data >> 16));
+        if ((report.Flags & 1) != 0 && !(remote && (MouseEnabled || Extra != null) && message is Win.Wheel or Win.HorizontalWheel)) return false;
+        if (message == Win.Move && pendingWarp.HasValue && (!remote || cursorBefore == null)) return true;
+        bool previous = inMouseReport;
+        inMouseReport = true;
+        try { return Physical(report.Point, message, (short)(report.Data >> 16), cursorBefore); }
+        finally { inMouseReport = previous; if (!previous) SignalPendingPosition(); }
+    }
+    // Windows can deliver a hook while another peer's injected move is still on
+    // the stack. Queue the anchor until the callback returns to the message loop.
+    void MoveCursor(Point point)
+    {
+        if (!inMouseReport)
+        {
+            pendingWarp = null;
+            positionCursor(point);
+            return;
+        }
+        pendingWarp = point;
+        lastParkAttempt = Environment.TickCount64;
+        SignalPendingPosition();
+    }
+    void SignalPendingPosition()
+    {
+        if (positionSignaled || pendingWarp == null || cover.IsDisposed) return;
+        positionSignaled = true;
+        nint handle = cover.Handle;
+        // Native caption tracking filters posted WinForms callbacks. A notification
+        // sent from another thread also reaches that loop, without injecting in the hook.
+        ThreadPool.QueueUserWorkItem(_ => Win.SendNotifyMessage(handle, CursorCover.PositionMessage, 0, 0));
+    }
+    void ApplyPendingPosition()
+    {
+        positionSignaled = false;
+        if (inMouseReport || warping || pendingWarp is not { } target) return;
+        pendingWarp = null;
+        positionCursor(target);
     }
     void Warp(Point p)
     {
         warping = true;
         try { InjectMove(p, layout.Local); }
-        finally { warping = false; }
+        finally { warping = false; SignalPendingPosition(); }
     }
     static void InjectMove(Point p, Rectangle desktop)
     {
@@ -201,8 +282,16 @@ sealed class PointerBridge : IDisposable
         uint y = (uint)Math.Clamp(((long)(p.Y - desktop.Top) * 65536 + 32768) / desktop.Height, 0, 65535);
         Win.mouse_event(0xC001, x, y, 0, Win.Tag);
     }
-    internal bool Physical(Point p, int msg, int data)
+    internal bool Physical(Point p, int msg, int data, Point? cursorBefore = null)
     {
+        var map = Movement;
+        if (Screens?.Group == true && !remote)
+        {
+            ComputerSession? owner = null;
+            if (msg == Win.LeftDown && Control.FromHandle(Win.GetAncestor(Win.WindowFromPoint(p),2)) is StreamWindow view)
+                owner = Screens.Computers.FirstOrDefault(c => c.Windows.OwnsView(view));
+            SelectComputer(owner ?? Screens.NearestComputer(map.ToWorld(p)));
+        }
         if (desktopBlocked) { desktop?.WakeGesture(); return false; }
         if (remote && allowWakeMove && msg == Win.Move)
         {
@@ -215,19 +304,47 @@ sealed class PointerBridge : IDisposable
         {
             reanchor = false;
             cover.At(anchor);
-            moveCursor(anchor);
+            MoveCursor(anchor);
             if (msg == Win.Move)
             {
-                var saved = layout.ToPeer(logical);
-                peer.Send(Kind.Mouse, new MouseSample(saved.X, saved.Y, Win.Move, 0));
+                if (Extra is { } extra) SendExtra(extra, Win.Move, 0);
+                else
+                {
+                    var saved = remoteTile!.ToNative(logical);
+                    peer?.Send(Kind.Mouse, new MouseSample(saved.X, saved.Y, Win.Move, 0));
+                }
                 return true;
             }
         }
         bool wasRemote = remote;
         bool returnedHome = false;
+        var before = Extra;
         if (remote && msg == Win.Move)
         {
-            var next = layout.Walk(remoteTile!, logical, new(logical.X + p.X - anchor.X, logical.Y + p.Y - anchor.Y));
+            // The low-level report is Windows' proposed position. A drag or focus
+            // change can leave the last accepted position far from the requested anchor.
+            var origin = cursorBefore ?? anchor;
+            var next = map.Walk(remoteTile!, logical, new(logical.X + p.X - origin.X, logical.Y + p.Y - origin.Y));
+            var after = Screens?.Target(next.Tile);
+            if (after?.Session.Desktop is { } nextComputer && Screens!.Group)
+            {
+                if (selected != nextComputer && (remotePress || localPress || heldButtons.Count != 0 || !nextComputer.Active.HasFlag(Sharing.Mouse)))
+                    next = (remoteTile!,map.Clamp(remoteTile!.Desk,next.Point));
+                else SelectComputer(nextComputer);
+                after = null;
+            }
+            if (before != after && (before != null || after != null))
+            {
+                bool dragging = remotePress || localPress || heldButtons.Count != 0;
+                if ((!next.Tile.Here && after == null && !MouseEnabled) || dragging)
+                    next = (remoteTile!,map.Clamp(remoteTile!.Desk,next.Point));
+                else
+                {
+                    ReleaseSentKeys();
+                    if (before != null) before.Session.EndPointer();
+                    else peer?.Send(Kind.ReleaseInput,0);
+                }
+            }
             logical = next.Point;
             remoteTile = next.Tile;
             if (next.Tile.Here)
@@ -235,20 +352,23 @@ sealed class PointerBridge : IDisposable
                 remote = false;
                 cover.Hide();
                 previousLocal = next.Tile.ToNative(logical);
-                moveCursor(previousLocal.Value);
+                MoveCursor(previousLocal.Value);
                 ReleaseSentKeys();
                 returnedHome = true;
             }
+            else if (cursorBefore.HasValue && origin != anchor && pendingWarp == null &&
+                Environment.TickCount64 - lastParkAttempt >= 120)
+                MoveCursor(anchor);
         }
         else if (!remote)
         {
-            var nativeTile = layout.LocalTile(p);
+            var nativeTile = map.LocalTile(p);
             logical = nativeTile.ToDesk(p);
             bool remapped = false;
             if (msg == Win.Move)
             {
                 var origin = previousLocal ?? p;
-                var tile = layout.LocalTile(origin);
+                var tile = map.LocalTile(origin);
                 var start = tile.ToDesk(origin);
                 var target = tile.ToDesk(p);
                 // Windows clips hardware motion at outer edges. Supply that last pixel when the report reaches the edge.
@@ -257,46 +377,64 @@ sealed class PointerBridge : IDisposable
                 else if (target.X == r.Left && p.X <= origin.X && (p.X != origin.X || p.Y == origin.Y)) target.X--;
                 if (target.Y == r.Bottom-1 && p.Y >= origin.Y && (p.Y != origin.Y || p.X == origin.X)) target.Y++;
                 else if (target.Y == r.Top && p.Y <= origin.Y && (p.Y != origin.Y || p.X == origin.X)) target.Y--;
-                var step = layout.Walk(tile,start,target);
-                var near = layout.Clamp(r,target);
-                if (WindowsEnabled) windows.Approach(step.Tile == tile ? step.Point : near, !step.Tile.Here);
-                bool carry = (MouseEnabled && !localPress && CrossingAllowed()) || (WindowsEnabled && windows.Dragging) || (FilesEnabled && files.Recognized);
+                var step = map.Walk(tile,start,target);
+                var near = map.Clamp(r,target);
+                var extra = Screens?.Target(step.Tile);
+                if (extra?.Session.Desktop is { } destinationComputer && Screens!.Group)
+                {
+                    SelectComputer(destinationComputer);
+                    if (selected != destinationComputer) step = (tile,near);
+                    extra = null;
+                }
+                var approach = step.Tile == tile ? step.Point : near;
+                if (WindowsEnabled) windows!.Approach(Screens?.PrimaryPoint(tile,approach) ?? approach, extra == null && !step.Tile.Here);
+                bool carry = extra != null ? !localPress && heldButtons.Count == 0 && CrossingAllowed() :
+                    (MouseEnabled && !localPress && CrossingAllowed()) || (WindowsEnabled && windows!.Dragging) || (FilesEnabled && files!.Recognized);
                 if (!step.Tile.Here && carry)
                 {
                     remote = true; remoteTile = step.Tile; logical = step.Point;
                     anchor = new(tile.Native.Left + tile.Native.Width / 2, tile.Native.Top + tile.Native.Height / 2);
-                    if (localPress && FilesEnabled && files.Recognized) files.Begin(anchor);
+                    if (localPress && FilesEnabled && files!.Recognized) files.Begin(anchor);
                     else cover.At(anchor);
-                    moveCursor(anchor);
-                    if (MouseEnabled) ReleaseLocalKeys();
+                    MoveCursor(anchor);
+                    if (MouseEnabled || extra != null) ReleaseLocalKeys();
                 }
-                else if (layout.Editable && step.Tile.Here && (MouseEnabled || windows.Dragging || files.Recognized))
+                else if (map.Editable && step.Tile.Here && (Screens != null || MouseEnabled || windows?.Dragging == true || files?.Recognized == true))
                 {
                     var physical = step.Tile.ToNative(step.Point);
                     logical = step.Point;
-                    if (physical != p) { moveCursor(physical); remapped = true; }
+                    if (physical != p) { MoveCursor(physical); remapped = true; }
                     previousLocal = physical;
                 }
             }
             if (!remapped) previousLocal = remote ? null : p;
             wasRemote |= remapped; // A tagged warp already delivered the corrected native position.
         }
+        if (msg is Win.LeftDown or Win.RightDown or Win.MiddleDown or Win.XDown) heldButtons.Add((msg,data));
+        if (msg is Win.LeftUp or Win.RightUp or Win.MiddleUp or Win.XUp) heldButtons.Remove((msg-1,data));
         if (msg == Win.LeftDown) { remotePress = remote; localPress = !remote; }
+        if (Extra is { } destination && remote)
+        {
+            SendExtra(destination,msg,data);
+            if (msg == Win.LeftUp) remotePress = localPress = false;
+            return true;
+        }
+        var primaryPoint = Screens?.PrimaryPoint(remote ? remoteTile! : map.HomeTile(logical),logical) ?? logical;
         bool dragFromPeer = remotePress;
-        bool owned = !dragFromPeer && ((FilesEnabled && files.Route(logical, msg, remote)) ||
-            (WindowsEnabled && windows.Route(logical, msg, remote)));
+        bool owned = !dragFromPeer && ((FilesEnabled && files!.Route(primaryPoint, msg, remote)) ||
+            (WindowsEnabled && windows!.Route(primaryPoint, msg, remote)));
         if (FilesEnabled && !remote && !dragFromPeer)
-            files.Track(logical, localPress && !windows.Dragging && !windows.CaptionPressed && msg != Win.LeftUp);
+            files!.Track(primaryPoint, localPress && windows?.Dragging != true && windows?.CaptionPressed != true && msg != Win.LeftUp);
         if (MouseEnabled && (remote || dragFromPeer))
         {
-            var q = layout.ToPeer(logical);
+            var q = layout.ToPeer(primaryPoint);
             // When moving a local title bar, the peer only needs a cursor; the real button belongs to the drag.
             if (!owned || msg == Win.Move)
-                peer.Send(Kind.Mouse, new MouseSample(q.X, q.Y, msg, data, layout.Editable && !remote ? logical : null));
+                peer!.Send(Kind.Mouse, new MouseSample(q.X, q.Y, msg, data, layout.Editable && !remote ? primaryPoint : null));
         }
         // The window owner needs the crossing coordinate while its native title-bar
         // drag is still active. ReleaseInput is an ordering barrier in the input queue.
-        if (returnedHome) peer.Send(Kind.ReleaseInput, 0);
+        if (returnedHome && before == null) peer?.Send(Kind.ReleaseInput, 0);
         if (msg == Win.LeftUp)
         {
             localPress = remotePress = false;
@@ -305,6 +443,12 @@ sealed class PointerBridge : IDisposable
         // Windows computes the next hardware delta from its last accepted cursor
         // position. Swallow the title-bar button, but let local motion advance.
         return remote || wasRemote || (msg != Win.Move && (dragFromPeer || owned));
+    }
+    readonly HashSet<(int Message,int Data)> heldButtons = [];
+    void SendExtra(MonitorChoice target, int message, int data, int modifiers = 0)
+    {
+        var bounds = remoteTile!.Desk;
+        target.Session.PointAt(target.Monitor, new(logical.X-bounds.X,logical.Y-bounds.Y),message,data,modifiers);
     }
     nint Key(int code, nint w, nint l)
     {
@@ -320,18 +464,20 @@ sealed class PointerBridge : IDisposable
                 if (up) shortcutKeys.Remove(key);
                 return 1;
             }
-            if ((k.Flags & 16) == 0 && remote && MouseEnabled)
+            if ((k.Flags & 16) == 0 && remote && (MouseEnabled || Extra != null))
             {
-                if (!up && !sentKeys.Contains(key) && RemoteShortcut != null && !sentKeys.Contains(0x5B) && !sentKeys.Contains(0x5C))
+                var shortcut = Extra == null ? RemoteShortcut : ScreenShortcut;
+                if (!up && !sentKeys.Contains(key) && shortcut != null && !sentKeys.Contains(0x5B) && !sentKeys.Contains(0x5C))
                 {
                     Keys chord = (Keys)key;
                     if (HeldOnPeer(0x11, 0xA2, 0xA3)) chord |= Keys.Control;
                     if (HeldOnPeer(0x12, 0xA4, 0xA5)) chord |= Keys.Alt;
                     if (HeldOnPeer(0x10, 0xA0, 0xA1)) chord |= Keys.Shift;
-                    if (RemoteShortcut(chord)) { shortcutKeys.Add(key); return 1; }
+                    if (shortcut(chord)) { shortcutKeys.Add(key); return 1; }
                 }
                 if (up) sentKeys.Remove((int)k.Key); else sentKeys.Add((int)k.Key);
-                peer.Send(Kind.Key, new KeySample((int)k.Key, (int)k.Scan, up, (k.Flags & 1) != 0));
+                if (Extra is { } extra) SendExtra(extra, (int)w,key, (int)((k.Scan << 16) | ((k.Flags & 1) << 24)));
+                else peer!.Send(Kind.Key, new KeySample((int)k.Key, (int)k.Scan, up, (k.Flags & 1) != 0));
                 return 1;
             }
             if ((k.Flags & 16) == 0 && k.Key is >= 1 and <= 254)
@@ -343,6 +489,7 @@ sealed class PointerBridge : IDisposable
     }
     bool HeldOnPeer(int generic, int left, int right) => sentKeys.Contains(generic) || sentKeys.Contains(left) || sentKeys.Contains(right);
     public void BringPointerBack() { if (remote) Reclaim(); }
+    public void PeerPointerStopped(MonitorSession session) { if (Extra?.Session == session) Reclaim(); }
     // The keyboard follows the pointer across the edge. A key held during the crossing
     // has its release sent to the peer, so release it here first or it stays down.
     void ReleaseLocalKeys()
@@ -361,11 +508,12 @@ sealed class PointerBridge : IDisposable
     }
     public Task Receive(MouseSample m)
     {
-        if (!MouseEnabled) return Task.CompletedTask;
+        if (!MouseEnabled || peer == null || windows == null || files == null) return Task.CompletedTask;
+        if (m.OutsideDesk == null) desktop?.RemoteActivity();
         if (desktopBlocked)
         {
             if (desktop?.CanWakeSaver == true && m.Message == Win.Move && m.OutsideDesk == null)
-                moveCursor(layout.FromWire(new(m.X, m.Y)));
+                MoveCursor(layout.FromWire(new(m.X, m.Y)));
             return Task.CompletedTask;
         }
         bool wheel = m.Message is Win.Wheel or Win.HorizontalWheel;
@@ -376,7 +524,7 @@ sealed class PointerBridge : IDisposable
         if (outside && FilesEnabled && files.Recognized) files.Begin(Cursor.Position);
         if (!outside)
         {
-            if (!wheel) moveCursor(point);
+            if (!wheel) MoveCursor(point);
             previousLocal = point;
         }
         bool owned = (FilesEnabled && files.Route(desk, m.Message, outside)) || (WindowsEnabled && windows.Route(desk, m.Message, outside));
@@ -409,7 +557,9 @@ sealed class PointerBridge : IDisposable
     }
     public void Receive(KeySample k)
     {
-        if (!MouseEnabled || desktopBlocked || k.Key is < 1 or > 254) return;
+        if (!MouseEnabled || k.Key is < 1 or > 254) return;
+        desktop?.RemoteActivity();
+        if (desktopBlocked) return;
         if (k.Up) receivedKeys.Remove(k.Key); else receivedKeys.Add(k.Key);
         Win.keybd_event((byte)k.Key, (byte)k.Scan, (k.Up ? 2u : 0) | (k.Extended ? 1u : 0), Win.Tag);
     }
@@ -422,29 +572,32 @@ sealed class PointerBridge : IDisposable
     }
     void ReleaseSentKeys()
     {
-        foreach (var key in sentKeys) peer.Send(Kind.Key, new KeySample(key, 0, true, false));
+        if (Extra == null) foreach (var key in sentKeys) peer?.Send(Kind.Key, new KeySample(key, 0, true, false));
         sentKeys.Clear();
     }
     public void Reclaim(bool returnCursor = true)
     {
         cover.Hide();
+        ReleaseSentKeys();
+        if (Extra is { } extra) extra.Session.EndPointer();
+        else peer?.Send(Kind.ReleaseInput, 0);
         if (remote && returnCursor)
         {
-            var home = layout.HomeTile(logical);
-            moveCursor(home.ToNative(layout.Clamp(home.Desk,logical)));
+            var home = Movement.HomeTile(logical);
+            MoveCursor(home.ToNative(Movement.Clamp(home.Desk,logical)));
         }
         previousLocal = null; remoteTile = null; reanchor = false;
         remote = remotePress = localPress = false;
-        ReleaseSentKeys();
-        peer.Send(Kind.ReleaseInput, 0);
+        heldButtons.Clear();
     }
     public void Recover()
     {
-        Reclaim(); files.Reset(); windows.RestoreAll(); peer.Send(Kind.RecoverWindows, 0);
+        Reclaim(); files?.Reset(); windows?.RestoreAll(); peer?.Send(Kind.RecoverWindows, 0);
     }
     public void Dispose()
     {
         hooked = false;
+        pendingWarp = null;
         if (desktop != null) desktop.Changed -= DesktopChanged;
         desktopWatch.Dispose();
         hookWatch.Dispose();

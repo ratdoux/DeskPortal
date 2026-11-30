@@ -14,6 +14,41 @@
 #include <vector>
 #include "GpuVideo.h"
 
+static HANDLE holdPower(wchar_t* description, POWER_REQUEST_TYPE extra) noexcept {
+    REASON_CONTEXT reason{};
+    reason.Version = POWER_REQUEST_CONTEXT_VERSION;
+    reason.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+    reason.Reason.SimpleReasonString = description;
+    HANDLE request = PowerCreateRequest(&reason);
+    if (request == INVALID_HANDLE_VALUE) return nullptr;
+    if (!PowerSetRequest(request, PowerRequestSystemRequired) || !PowerSetRequest(request, extra)) {
+        CloseHandle(request);
+        return nullptr;
+    }
+    return request;
+}
+
+static void releasePower(HANDLE request, POWER_REQUEST_TYPE extra) noexcept {
+    PowerClearRequest(request, extra);
+    PowerClearRequest(request, PowerRequestSystemRequired);
+    CloseHandle(request);
+}
+
+extern "C" __declspec(dllexport) HANDLE HoldStreamPower() noexcept {
+    wchar_t reason[] = L"DeskPortal is streaming a visible window or display";
+    return holdPower(reason, PowerRequestDisplayRequired);
+}
+extern "C" __declspec(dllexport) void ReleaseStreamPower(HANDLE request) noexcept {
+    releasePower(request, PowerRequestDisplayRequired);
+}
+extern "C" __declspec(dllexport) HANDLE HoldInputPower() noexcept {
+    wchar_t reason[] = L"DeskPortal is receiving mouse and keyboard input from a paired computer";
+    return holdPower(reason, PowerRequestExecutionRequired);
+}
+extern "C" __declspec(dllexport) void ReleaseInputPower(HANDLE request) noexcept {
+    releasePower(request, PowerRequestExecutionRequired);
+}
+
 using namespace winrt;
 using winrt::Windows::Graphics::SizeInt32;
 using namespace winrt::Windows::Graphics::Capture;

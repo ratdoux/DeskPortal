@@ -33,6 +33,8 @@ sealed record DesktopTopology(Rectangle Bounds, DisplayInfo[] Displays)
 sealed record TilePosition(string Id, int X, int Y);
 sealed record ScreenPlan(TilePosition[] Here, TilePosition[] There)
 {
+    public long GroupVersion { get; init; }
+    public Guid GroupAuthor { get; init; }
     public ScreenPlan Reverse() => new(There, Here);
     static string PathFor(string peer) => Path.Combine(AppStorage.Root, "layouts",
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(peer.ToUpperInvariant()))) + ".json");
@@ -134,6 +136,15 @@ sealed class DeskLayout
     {
         if (Validate(plan, out var tiles) is { } error) throw new InvalidDataException(error);
         Tiles = tiles; Plan = plan;
+    }
+    // Derived from a validated group map. Two computers may have a third
+    // computer between them, so their own subset can contain a gap.
+    public void ApplyGroupTiles(DisplayTile[] tiles)
+    {
+        Tiles = tiles;
+        TilePosition[] Positions(bool here) => tiles.Where(t => t.Here == here)
+            .Select(t => new TilePosition(t.Display.Id,t.Desk.X,t.Desk.Y)).ToArray();
+        Plan = new(Positions(true),Positions(false));
     }
     public Point Clamp(Rectangle r, Point p) => new(Math.Clamp(p.X,r.Left,r.Right-1),Math.Clamp(p.Y,r.Top,r.Bottom-1));
     DisplayTile Nearest(Point p, bool here, bool native)

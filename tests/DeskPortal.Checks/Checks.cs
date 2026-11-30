@@ -286,7 +286,7 @@ static class Checks
         var registrations = new SessionHotkeys();
         var competitor = new SessionHotkeys();
         bool Enabled(DeskAction action) => action == DeskAction.Performance;
-        var bindings = new ActionShortcuts { History = Keys.None, Recover = Keys.None };
+        var bindings = new ActionShortcuts { History = Keys.None, Recover = Keys.None, Project = Keys.None };
         try
         {
             foreach (var key in ActionShortcuts.MainKeys.Where(k => k is >= Keys.F1 and <= Keys.F11))

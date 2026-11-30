@@ -4,7 +4,7 @@ namespace DeskLink;
 
 // Display power and input desktop availability are separate. A dark display can
 // still deliver hardware reports. A screensaver or locked desktop owns its input.
-sealed class DesktopAvailability
+sealed class DesktopAvailability(Action? signalActivity = null)
 {
     static readonly Guid sessionDisplay = new("2B84C20E-AD23-4DDF-93DB-05FFBD7EFCA5");
     [DllImport("user32.dll")] static extern nint RegisterPowerSettingNotification(nint hwnd, in Guid setting, uint flags);
@@ -13,6 +13,29 @@ sealed class DesktopAvailability
     [DllImport("wtsapi32.dll")] static extern bool WTSUnRegisterSessionNotification(nint hwnd);
     [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
     static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+    [DllImport("DeskCapture.dll")] static extern nint HoldInputPower();
+    [DllImport("DeskCapture.dll")] static extern void ReleaseInputPower(nint request);
+    nint inputPower;
+    internal bool HoldingInputPower => inputPower != 0;
+    public void SetInputSharing(bool connected)
+    {
+        if (connected && inputPower == 0) inputPower = HoldInputPower();
+        else if (!connected && inputPower != 0) { ReleaseInputPower(inputPower); inputPower = 0; }
+    }
+    long nextRemoteActivity;
+    public void RemoteActivity()
+    {
+        long now = Environment.TickCount64;
+        if (now < nextRemoteActivity) return;
+        nextRemoteActivity = now + 5000;
+        if (signalActivity != null) signalActivity();
+        else
+        {
+            SetThreadExecutionState(3); // ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+            if (DisplayOff && window != 0) Win.PostMessage(window, 0x112, 0xF170, -1); // SC_MONITORPOWER, on
+        }
+    }
     nint power, window;
     bool sessionNotifications, locked, saver, otherDesktop;
     internal const int PollMessage = 0x8247;
@@ -61,7 +84,12 @@ sealed class DesktopAvailability
             Marshal.ReadInt32(data, 16) == sizeof(int))
         {
             bool off = Marshal.ReadInt32(data, 20) == 0;
-            if (DisplayOff != off) { DisplayOff = off; Changed?.Invoke(); }
+            if (DisplayOff != off) { DisplayOff = off; if (off) nextRemoteActivity = 0; Changed?.Invoke(); }
+        }
+        else if (msg == 0x218 && code == 0x12 && HoldingInputPower) // PBT_APMRESUMEAUTOMATIC
+        {
+            SetInputSharing(false);
+            SetInputSharing(true);
         }
         else if (msg == 0x2B1 && (code == 7 || code == 8)) // WTS_SESSION_LOCK / UNLOCK
         {

@@ -4,7 +4,7 @@ sealed class LayoutEditor : Form
 {
     readonly TileBoard board;
     public ScreenPlan Selection => board.Selection;
-    public LayoutEditor(DeskLayout layout, string peer, DeskAppearance appearance)
+    public LayoutEditor(DeskLayout layout, string peer, DeskAppearance appearance, Dictionary<string,string>? labels = null)
     {
         SuspendLayout();
         Text = "DeskPortal screen layout"; Font = new Font("Segoe UI",10);
@@ -13,8 +13,9 @@ sealed class LayoutEditor : Form
         var body = DeskStyle.Column(Tone.Canvas,16);
         body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         DeskStyle.Row(body,DeskStyle.Heading("Screen layout",24));
-        DeskStyle.Row(body,DeskStyle.Caption("Drag screens together at their edges. Changes apply to both computers."));
-        board = new TileBoard(layout,peer);
+        DeskStyle.Row(body,DeskStyle.Caption(labels == null ? "Drag screens together at their edges. Changes apply to both computers." :
+            "Join screen edges to choose where this PC’s mouse crosses between computers."));
+        board = new TileBoard(layout,peer,labels);
         var frame = DeskStyle.Column(Tone.Frame,8);
         frame.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         DeskStyle.Row(frame,board,true); DeskStyle.Row(body,frame,true);
@@ -74,10 +75,11 @@ sealed class TileBoard : Control
     RectangleF viewport;
     Point press, initial;
     bool dragging;
-    public TileBoard(DeskLayout layout,string peer)
+    public TileBoard(DeskLayout layout,string peer, Dictionary<string,string>? labels = null)
     {
         this.layout = layout; boxes = layout.Tiles.Select(t => t.Desk).ToArray();
-        names = layout.Tiles.Select((t,i) => $"{(t.Here ? Environment.MachineName : peer)} · {ScreenNumber(t,i)}").ToArray();
+        names = layout.Tiles.Select((t,i) => (!t.Here ? labels?.GetValueOrDefault(t.Display.Id) : null) ??
+            $"{(t.Here ? Environment.MachineName : peer)} · {ScreenNumber(t,i)}").ToArray();
         Dock = DockStyle.Fill; DoubleBuffered = true; ResizeRedraw = true; TabStop = true;
         AccessibleName = "Screen positions"; AccessibleRole = AccessibleRole.Diagram; Tag = Tone.Surface;
         SetStyle(ControlStyles.Selectable,true);

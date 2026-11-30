@@ -112,7 +112,11 @@ sealed class CaptureStream : IDisposable
     }
     public void Share()
     {
-        if (Interlocked.CompareExchange(ref sharedAt, Stopwatch.GetTimestamp(), 0) == 0) handoff.TrySetResult();
+        if (Interlocked.CompareExchange(ref sharedAt, Stopwatch.GetTimestamp(), 0) == 0)
+        {
+            lock (powerGate) UpdatePower();
+            handoff.TrySetResult();
+        }
         movement.TrySetResult();
     }
     public void OfferOpeningPicture(Task<DragOpeningPicture?> pending, Size windowSize)
@@ -141,7 +145,28 @@ sealed class CaptureStream : IDisposable
     public volatile bool WantPreview;
     public void PrepareForMovement() => movement.TrySetResult();
     // Set while the receiving PC has this window minimized. Capture keeps the newest picture ready.
-    public volatile bool Paused;
+    [DllImport("DeskCapture.dll")] static extern nint HoldStreamPower();
+    [DllImport("DeskCapture.dll")] static extern void ReleaseStreamPower(nint request);
+    readonly object powerGate = new();
+    nint powerRequest;
+    internal bool HoldingStreamPower { get { lock (powerGate) return powerRequest != 0; } }
+    bool ended;
+    volatile bool pausedByViewer;
+    public bool Paused
+    {
+        get => pausedByViewer;
+        set { lock (powerGate) { pausedByViewer = value; UpdatePower(); } }
+    }
+    void UpdatePower()
+    {
+        bool visible = !ended && !pausedByViewer && Volatile.Read(ref sharedAt) != 0;
+        if (visible && powerRequest == 0) powerRequest = HoldStreamPower();
+        else if (!visible && powerRequest != 0) { ReleaseStreamPower(powerRequest); powerRequest = 0; }
+    }
+    void EndPower()
+    {
+        lock (powerGate) { ended = true; UpdatePower(); }
+    }
     public volatile string Description = "";
     public FrameMeter Meter { get; } = new();
 
@@ -201,7 +226,8 @@ sealed class CaptureStream : IDisposable
                 }
                 Meter.ObserveStage("Local preview", Stopwatch.GetTimestamp() - start);
             }
-            void Publish(nint source, int w, int h, int stride, StreamOptions settings)
+            bool retryPicture = false;
+            void Publish(nint source, int w, int h, int stride, StreamOptions settings, bool repeat)
             {
                 var click = Volatile.Read(ref pendingClick);
                 long sampledAt = Stopwatch.GetTimestamp();
@@ -211,7 +237,7 @@ sealed class CaptureStream : IDisposable
                     click = null;
                 if (w < 1 || h < 1 || (long)w * h > 32_000_000) throw new IOException("Window dimensions exceed the capture limit.");
                 bool still = settings.Codec is FrameCodec.Png or FrameCodec.Jpeg;
-                if (last == null)
+                if (!liveStarted)
                 {
                     bool needOpening;
                     lock (openingGate) { liveStarted = true; needOpening = !openingSent; }
@@ -233,6 +259,7 @@ sealed class CaptureStream : IDisposable
                 long start = Stopwatch.GetTimestamp();
                 if (still)
                 {
+                    retryPicture = false;
                     gpuVideo.Dispose(); video.Dispose();
                     using var bitmap = ReadBitmap(source, w, h, stride);
                     frame = Still(bitmap, settings.Codec, settings.JpegQuality);
@@ -245,7 +272,8 @@ sealed class CaptureStream : IDisposable
                     {
                         try
                         {
-                            frame = gpuVideo.Encode(settings, source, w, h, 0);
+                            frame = gpuVideo.Encode(settings, source, w, h, 0, repeat);
+                            retryPicture = gpuVideo.NeedsMoreInput;
                             setup = gpuVideo.SetupTicks;
                             Description = gpuVideo.Description;
                             video.Dispose();
@@ -263,15 +291,17 @@ sealed class CaptureStream : IDisposable
                         nint pixels = source;
                         int pitch = stride;
                         if (pitch == 0) Marshal.ThrowExceptionForHR(ReadCapturePixels(capture, out pixels, out pitch));
-                        frame = video.Encode(settings, pixels, w, h, pitch);
+                        frame = video.Encode(settings, pixels, w, h, pitch, repeat);
+                        retryPicture = video.NeedsMoreInput;
                         setup += video.SetupTicks;
                         Description = video.Description;
                     }
                 }
                 long encodeTime = Stopwatch.GetTimestamp() - start;
+                if (frame.Length == 0) return;
                 Meter.ObserveStage("Encoder setup", setup);
                 Meter.ObserveStage("Encode", encodeTime - setup);
-                if (click != null && ReferenceEquals(Interlocked.CompareExchange(ref pendingClick, null, click), click) &&
+                if (!retryPicture && click != null && ReferenceEquals(Interlocked.CompareExchange(ref pendingClick, null, click), click) &&
                     !still && (decoders & VideoCodec.ClickFeedback) != 0)
                 {
                     double sourceMs = Stopwatch.GetElapsedTime(click.Received, sampledAt).TotalMilliseconds;
@@ -391,9 +421,9 @@ sealed class CaptureStream : IDisposable
                             {
                                 bool changed = Changed(bits, ref previousDialog);
                                 if (paused) missed |= changed;
-                                else if (changed || missed || last != settings)
+                                else if (changed || missed || last != settings || retryPicture)
                                 {
-                                    Publish(bits.Scan0, size.Width, size.Height, bits.Stride, settings);
+                                    Publish(bits.Scan0, size.Width, size.Height, bits.Stride, settings, !changed && !missed && retryPicture);
                                     missed = false;
                                 }
                             }
@@ -408,9 +438,9 @@ sealed class CaptureStream : IDisposable
                         if (stop.IsCancellationRequested) break;
                         ObserveTexture(texture);
                         if (paused) missed |= rc == 0;
-                        else if (texture != 0 && (rc == 0 || missed || last != settings))
+                        else if (texture != 0 && (rc == 0 || missed || last != settings || retryPicture))
                         {
-                            Publish(texture, w, h, 0, settings);
+                            Publish(texture, w, h, 0, settings, rc != 0 && !missed && retryPicture);
                             missed = false;
                         }
                         else if (texture != 0 && WantPreview && !previewSent)
@@ -427,6 +457,7 @@ sealed class CaptureStream : IDisposable
             catch (Exception ex) { if (!stop.IsCancellationRequested) onFailure(ex.Message); }
             finally
             {
+                EndPower();
                 lock (openingGate) liveStarted = true;
                 try
                 {
@@ -496,6 +527,7 @@ sealed class CaptureStream : IDisposable
     }
     public void Dispose()
     {
+        EndPower();
         lock (stop) { if (!finished.Task.IsCompleted) stop.Cancel(); }
     }
 }

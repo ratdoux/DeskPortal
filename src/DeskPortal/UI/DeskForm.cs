@@ -6,7 +6,31 @@ using System.Threading.Channels;
 
 namespace DeskLink;
 
-sealed class DeskForm : Form
+sealed record ComputerRow(IPAddress Address, string Name, string Status, NearbyComputer? Nearby = null, bool ScreenPeer = false)
+{
+    public override string ToString() => $"{Name} ({Address}) · {Status}";
+
+    public static ComputerRow[] List(IEnumerable<NearbyComputer> nearby, IPAddress? mainAddress, string? mainName, ScreenPeers screens)
+    {
+        var rows = new Dictionary<IPAddress, ComputerRow>();
+        foreach (var pc in nearby)
+            rows[pc.Address] = new(pc.Address, pc.Name, "Available", pc);
+        if (mainAddress != null && mainName != null)
+            rows[mainAddress] = new(mainAddress, mainName, "Connected");
+        foreach (var ip in screens.Addresses)
+        {
+            var name = screens.ConnectedName(ip);
+            string status = name != null ? "Connected" : screens.Busy(ip) ? "Connecting…" : "Saved";
+            if (rows.TryGetValue(ip, out var row))
+                rows[ip] = row with { Name = name ?? row.Name, Status = status == "Saved" ? row.Status : status, ScreenPeer = true };
+            else rows[ip] = new(ip, name ?? ip.ToString(), status, ScreenPeer: true);
+        }
+        return rows.Values.OrderByDescending(r => r.Address.Equals(mainAddress) || r.Nearby != null)
+            .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ThenBy(r => r.Address.ToString()).ToArray();
+    }
+}
+
+sealed partial class DeskForm : Form
 {
     readonly DeskList computers = new() { AccessibleName = "Nearby computers" };
     readonly Guid deviceId = Guid.NewGuid();
@@ -14,17 +38,9 @@ sealed class DeskForm : Form
     readonly BlockButton networkAccess = new() { Text = "Network access" };
     readonly Label machine = DeskStyle.Caption($"This PC  ·  {Environment.MachineName}\nIPv4  ·  Checking…");
     readonly Panel dashboard = new() { Dock = DockStyle.Fill, AutoScroll = true };
-    IPAddress? networkPeer;
     int addressRevision;
     QuickStartForm? guide;
-    CancellationTokenSource? discoveryLifetime;
-    Task discoveryTask = Task.CompletedTask;
-    bool configuringNetwork;
     NearbyComputers? nearby;
-    NearbyComputer? outgoing;
-    TaskCompletionSource<TcpClient>? connectBack;
-    (IPAddress Address, Channel<TcpClient> Queue)? attaching;
-    bool comparing;
     readonly ComboBox side = new() { AccessibleName = "Other screen position", DropDownStyle = ComboBoxStyle.DropDownList,
         FlatStyle = FlatStyle.Flat, Width = 120 };
     readonly BlockButton connect = new() { Text = "Connect", Enabled = false },
@@ -56,6 +72,10 @@ sealed class DeskForm : Form
     readonly SessionHotkeys hotkeys = new();
     readonly MonitorInput monitorInput = new();
     readonly ScreenPeers screenPeers;
+    readonly ClipboardTimeline groupClipboard = new();
+    ComputerSession? SelectedComputer => computers.SelectedItem is ComputerRow row ? screenPeers.Session(row.Address)?.Desktop : null;
+    ComputerSession? FileRecipient => computers.SelectedItem is ComputerRow ? SelectedComputer : screenPeers.Desktops.Count() == 1 ? screenPeers.Desktops.First() : null;
+    IEnumerable<ComputerSession> ClipboardPeers => screenPeers.Desktops.Where(c => c.Active.HasFlag(Sharing.Clipboard));
     MonitorSession? primaryScreen;
     MonitorPicker? picker;
     ScreenPeerDialog? peerDialog;
@@ -63,7 +83,6 @@ sealed class DeskForm : Form
     readonly BlockButton stopScreens = new() { Text = "Stop projecting", Visible = false };
     readonly Label screenStatus = new() { AutoSize = true, Visible = false };
     readonly BlockButton preferences = new() { Text = "Settings" }, stats = new() { Text = "Performance" };
-    CancellationTokenSource? pending;
     // The transfer connection's reader thread also reads these three. See WriteChunk.
     volatile Peer? peer;
     volatile SharedClipboard? clipboard;
@@ -71,9 +90,11 @@ sealed class DeskForm : Form
     DeskLayout? layout;
     WindowDesk? windows;
     PointerBridge? pointer;
+    PointerBridge? screenPointer;
+    ScreenPointerLayout? pointerLayout;
     InputThreadPriority? inputThreadPriority;
     EdgeFiles? edgeFiles;
-    bool hosting, listeningClipboard;
+    bool listeningClipboard;
     uint sequence;
     readonly System.Windows.Forms.Timer observe = new() { Interval = 90 };
     readonly System.Windows.Forms.Timer performanceTimer = new() { Interval = 1000 };
@@ -98,6 +119,11 @@ sealed class DeskForm : Form
             using var prompt = new PairingDialog(name, code);
             return await prompt.Ask(peerDialog is { Visible: true } ? peerDialog : this, token);
         });
+        screenPeers.Availability = listenToDesktop ? desktop : null;
+        screenPeers.HistoryChanged = RefreshHistory;
+        screenPeers.ProjectRequested = ProjectScreen;
+        screenPeers.RemotePointer = sample => { if (sample.OutsideDesk == null) screenPointer?.BringPointerBack(); };
+        screenPeers.GroupMessage = GroupMessage;
         Font = new Font("Segoe UI", 10);
         AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(822, 540);
@@ -109,7 +135,7 @@ sealed class DeskForm : Form
         UpdateShortcutHint();
         preferences.Click += (_, _) =>
         {
-            using var dialog = new SettingsDialog(settings, PeerFeatures, bindings => hotkeys.CheckAvailable(Handle, bindings));
+            using var dialog = new SettingsDialog(settings, SelectedComputer?.Remote ?? PeerFeatures, bindings => hotkeys.CheckAvailable(Handle, bindings));
             if (dialog.ShowDialog(this) != DialogResult.OK) return;
             var selected = dialog.Selection;
             try { selected.Save(); }
@@ -122,30 +148,29 @@ sealed class DeskForm : Form
             if (performanceForm != null) { performanceForm.Activate(); return; }
             performanceForm = new PerformanceForm(settings.Appearance);
             performanceForm.FormClosed += (_, _) => performanceForm = null;
-            performanceForm.Render(performance);
+            performanceForm.Render(SelectedComputer?.Performance ?? performance);
             performanceForm.Show(this);
         };
         performanceTimer.Tick += (_, _) =>
         {
-            if (performance == null) return;
-            var sample = performance.Sample();
+            var current = SelectedComputer?.Performance ?? performance ?? screenPeers.Desktops.FirstOrDefault()?.Performance;
+            if (current == null) return;
+            var sample = current.Sample();
             var sending = sample.Windows.Where(w => w.Sending).ToArray();
             streamState.Visible = sending.Length > 0;
             if (sending.Length > 0)
                 streamState.Text = $"Sending · {string.Join(" / ", sending.Select(w => w.Codec).Distinct())} · {sending.Sum(w => w.Mbps):F1} Mbps actual (total)";
-            performanceForm?.Render(performance);
+            performanceForm?.Render(current);
         };
         void ChooseComputer()
         {
-            if (pending == null && computers.SelectedItem is NearbyComputer pc) _ = Connect(pc, null);
+            if (computers.SelectedItem is not ComputerRow row) return;
+            if (screenPeers.Ready(row.Address) && !screenPeers.Busy(row.Address))
+                _ = screenPeers.Connect(row.Address,expected:row.Nearby);
         }
         connect.Click += (_, _) => ChooseComputer();
-        computers.SelectedIndexChanged += (_, _) =>
-        {
-            connect.Enabled = pending == null && peer == null && computers.SelectedItem != null;
-            if (layout == null) arrangement.SetPeer((computers.SelectedItem as NearbyComputer)?.Name);
-        };
-        computers.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left && computers.IndexFromPoint(e.Location) >= 0) ChooseComputer(); };
+        computers.SelectedIndexChanged += (_, _) => UpdateComputerSelection();
+        computers.MouseDoubleClick += (_, e) => { if (e.Button == MouseButtons.Left && computers.IndexFromPoint(e.Location) >= 0) ChooseComputer(); };
         computers.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ChooseComputer(); } };
         Shown += async (_, _) =>
         {
@@ -153,34 +178,40 @@ sealed class DeskForm : Form
             if (listenToDesktop && !closing)
             {
                 try { await screenPeers.Initialize(); }
-                catch (Exception ex) { Status($"Could not start screen pairing. {ex.Message}"); }
+                catch (Exception ex) { Status($"Could not set up computer access. {ex.Message}"); }
+                if (!closing) { _ = DiscoverGroup(); if (!screenPeers.Addresses.Any()) ManageScreenPeers(); }
             }
-            if (listenToDesktop && !closing) await ConfigureNetwork(false);
         };
-        networkAccess.Click += async (_, _) => await ConfigureNetwork(true);
-        disconnect.Click += (_, _) => Detach("Disconnected");
+        networkAccess.Click += (_, _) => ManageScreenPeers();
+        disconnect.Click += (_, _) =>
+        {
+            if (computers.SelectedItem is ComputerRow row && screenPeers.Busy(row.Address)) screenPeers.Disconnect(row.Address);
+            else if (peer != null) Detach("Disconnected");
+        };
         restore.Click += (_, _) => RecoverAll();
         files.Click += (_, _) =>
         {
-            using var dialog = new OpenFileDialog { Multiselect = true, Title = "Send files to the paired PC" };
-            if (dialog.ShowDialog(this) == DialogResult.OK) clipboard?.SendFiles(dialog.FileNames);
+            var recipient = FileRecipient?.Clipboard ?? clipboard;
+            if (recipient == null) return;
+            using var dialog = new OpenFileDialog { Multiselect = true, Title = $"Send files to {(computers.SelectedItem as ComputerRow)?.Name ?? pairedName}" };
+            if (dialog.ShowDialog(this) == DialogResult.OK) recipient.SendFiles(dialog.FileNames);
         };
-        void UseSelected() { if (history.SelectedItem is HistoryItem item) clipboard?.Select(item); }
+        void UseSelected() { if (history.SelectedItem is HistoryItem item) (ClipboardPeers.FirstOrDefault(c => item.Paths == null || c.Active.HasFlag(Sharing.Files))?.Clipboard ?? clipboard)?.Select(item); }
         use.Click += (_, _) => UseSelected();
-        history.SelectedIndexChanged += (_, _) => use.Enabled = active.HasFlag(Sharing.Clipboard) && history.SelectedItem != null;
+        history.SelectedIndexChanged += (_, _) => use.Enabled = (ClipboardPeers.Any() || active.HasFlag(Sharing.Clipboard)) && history.SelectedItem != null;
         history.DoubleClick += (_, _) => UseSelected();
         history.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { e.Handled = true; UseSelected(); } };
         AllowDrop = true;
-        DragEnter += (_, e) => e.Effect = active.HasFlag(Sharing.Files) && e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
-        DragDrop += (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) clipboard?.SendFiles(paths); };
+        DragEnter += (_, e) => e.Effect = (FileRecipient?.Active.HasFlag(Sharing.Files) == true || active.HasFlag(Sharing.Files)) && e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+        DragDrop += (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) (FileRecipient?.Clipboard ?? clipboard)?.SendFiles(paths); };
         observe.Tick += (_, _) =>
         {
             observe.Stop();
-            try { clipboard?.Observe(); }
+            try { (ClipboardPeers.OrderByDescending(c => c.Active.HasFlag(Sharing.Files)).FirstOrDefault()?.Clipboard ?? clipboard)?.Observe(); }
             catch (ExternalException) { if (++clipboardRetries <= 4) observe.Start(); }
             catch (Exception ex) { Status(ex.Message); }
         };
-        FormClosing += (_, _) => { closing = true; picker?.Close(); formLifetime.Cancel(); Detach("Closed"); screenPeers.Dispose(); monitorInput.Dispose(); };
+        FormClosing += (_, _) => { closing = true; desktop.SetInputSharing(false); picker?.Close(); formLifetime.Cancel(); screenPointer?.Dispose(); Detach("Closed"); screenPeers.Dispose(); monitorInput.Dispose(); };
         displaySettle.Tick += (_, _) => CheckTopology();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += DisplayChanged;
         FormClosed += (_, _) => { Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= DisplayChanged; displaySettle.Dispose(); observe.Dispose(); performanceTimer.Dispose(); };
@@ -237,16 +268,10 @@ sealed class DeskForm : Form
         DeskStyle.Row(devices, DeskStyle.Caption("Screen layout"));
         DeskStyle.Row(devices, arrangement); side.SelectedIndexChanged += (_, _) => arrangement.SetSide(side.SelectedIndex == 0);
         DeskStyle.Row(devices, DeskStyle.LineOf(side, connect, editLayout));
-        var manage = new BlockButton { Text = "Screen peers…" }; DeskStyle.Button(manage); DeskStyle.Button(project);
-        manage.Click += (_, _) =>
-        {
-            if (peerDialog != null) { peerDialog.Activate(); return; }
-            peerDialog = new(screenPeers, settings.Appearance);
-            peerDialog.FormClosed += (_, _) => peerDialog = null;
-            peerDialog.Show(this);
-        };
+        networkAccess.Text = "Manage computers";
+        DeskStyle.Button(project);
         project.Click += (_, _) => ProjectScreen();
-        DeskStyle.Row(devices, DeskStyle.LineOf(project, manage));
+        DeskStyle.Row(devices, DeskStyle.LineOf(project));
         var clipHeading = DeskStyle.Heading("Clipboard history");
         clipHeading.Tag = Tone.Complement; clipHeading.Padding = new Padding(6, 2, 6, 2);
         DeskStyle.Row(clips, clipHeading); DeskStyle.Row(clips, ListArea(history, noHistory), true);
@@ -303,7 +328,7 @@ sealed class DeskForm : Form
     async Task<IPAddress[]> RefreshLocalAddress()
     {
         int revision = ++addressRevision;
-        var target = networkPeer;
+        var target = screenPeers.Addresses.FirstOrDefault();
         var addresses = await Task.Run(() => LocalIPv4.Read(target));
         if (!closing && !IsDisposed && revision == addressRevision)
             machine.Text = $"This PC  ·  {Environment.MachineName}\nIPv4  ·  {addresses.FirstOrDefault()?.ToString() ?? "Unavailable"}";
@@ -319,9 +344,31 @@ sealed class DeskForm : Form
     }
     IEnumerable<MonitorSession> ScreenSessions() => primaryScreen == null ? screenPeers.Sessions : screenPeers.Sessions.Prepend(primaryScreen);
     MonitorChoice[] ScreenChoices() => ScreenSessions().SelectMany(s => s.Choices).OrderBy(c => c.Session.Name).ThenBy(c => c.Number).ToArray();
+    void ManageScreenPeers(IPAddress? selected = null)
+    {
+        if (peerDialog == null)
+        {
+            peerDialog = new(screenPeers, settings.Appearance);
+            peerDialog.FormClosed += (_, _) => peerDialog = null;
+            peerDialog.Show(this);
+        }
+        if (selected != null) peerDialog.RefreshPeers(selected);
+        peerDialog.Activate();
+    }
     void ScreensChanged()
     {
         if (closing || !IsHandleCreated) return;
+        if (listenToDesktop)
+            desktop.SetInputSharing((peer != null && active.HasFlag(Sharing.Mouse)) ||
+                screenPeers.Sessions.Any(s => s.Desktop?.Active.HasFlag(Sharing.Mouse) ?? s.CanPoint));
+        RefreshComputers();
+        RefreshPointerLayout();
+        if (peer == null)
+        {
+            int count = screenPeers.Sessions.Count();
+            state.Text = count switch { 0 => "Disconnected", 1 => $"Connected to {screenPeers.Sessions.First().Name}", _ => $"{count} computers connected" };
+            if (listenToDesktop) UpdateGroupControls();
+        }
         var choices = ScreenChoices();
         project.Enabled = choices.Length > 0;
         restore.Enabled = ActionEnabled(DeskAction.Recover);
@@ -335,6 +382,56 @@ sealed class DeskForm : Form
             var warning = hotkeys.Update(Handle, settings.Shortcuts, ActionEnabled);
             shortcutWarning.Text = warning ?? ""; shortcutWarning.Visible = warning != null;
         }
+    }
+    void RefreshPointerLayout()
+    {
+        if (closing) return;
+        var choices = screenPeers.Sessions.Where(s => !Equals(s.Address,peer?.RemoteAddress))
+            .OrderBy(s => s.Address?.ToString(),StringComparer.Ordinal).SelectMany(s => s.Desktop != null ? s.Inventory : s.PointerDisplays).ToArray();
+        if (choices.Length == 0 || pointerLayout?.PrimaryPlan != layout?.Plan || pointerLayout?.Extras.SequenceEqual(choices) != true)
+        {
+            if (pointerLayout != null)
+                foreach (var choice in pointerLayout.Extras) choice.Session.PointerStopped = null;
+            pointerLayout = choices.Length == 0 ? null : new(topology,layout,pairedName,choices,listenToDesktop);
+            layoutVersion = pointerLayout?.Map.Plan.GroupVersion ?? 0;
+            layoutAuthor = pointerLayout?.Map.Plan.GroupAuthor ?? Guid.Empty;
+            if (layoutVersion > 0 && layoutAuthor == Guid.Empty) layoutAuthor = deviceId;
+            if (pointerLayout is { Group:true } group)
+                foreach (var member in group.Computers) member.Peer.Send(Kind.RequestGroupLayout,true);
+        }
+        if (pointerLayout == null || pointer != null)
+        {
+            screenPointer?.Dispose();
+            screenPointer = null;
+        }
+        else if (screenPointer == null)
+        {
+            screenPointer = new(null,null,pointerLayout.Map,null,desktop: listenToDesktop ? desktop : null);
+            if (listenToDesktop) screenPointer.InstallHooks();
+        }
+        var bridge = pointer ?? screenPointer;
+        if (bridge != null)
+        {
+            bridge.UseScreens(pointerLayout);
+            if (pointerLayout?.Group == true) bridge.RemoteShortcut = chord =>
+            {
+                if (hotkeys.Find(chord) is not { } action) return false;
+                if (action == DeskAction.Project && bridge.ControlledComputer is { } dest) dest.Peer.Send(Kind.MonitorPicker,true);
+                else BeginInvoke(() => RunAction(action));
+                return true;
+            };
+            bridge.Crossing = settings.Crossing;
+            bridge.ScreenShortcut = chord =>
+            {
+                if (hotkeys.Find(chord) != DeskAction.Recover) return false;
+                BeginInvoke(RecoverAll); return true;
+            };
+            if (pointerLayout != null)
+                foreach (var choice in pointerLayout.Extras)
+                    choice.Session.PointerStopped = () => bridge.PeerPointerStopped(choice.Session);
+        }
+        arrangement.SetLayout(pointerLayout?.Map ?? layout,pointerLayout?.Labels);
+        editLayout.Visible = pointerLayout != null || layout?.Editable == true;
     }
     void ProjectScreen()
     {
@@ -352,16 +449,18 @@ sealed class DeskForm : Form
     bool ActionEnabled(DeskAction action) => action switch
     {
         DeskAction.Project => ScreenSessions().Any(s => s.Available),
-        DeskAction.History => pointer != null && active.HasFlag(Sharing.Clipboard),
-        DeskAction.Files => pointer != null && active.HasFlag(Sharing.Files),
+        DeskAction.History => ClipboardPeers.Any() || pointer != null && active.HasFlag(Sharing.Clipboard),
+        DeskAction.Files => FileRecipient?.Active.HasFlag(Sharing.Files) == true || pointer != null && active.HasFlag(Sharing.Files),
         DeskAction.Recover => pointer != null || screenPeers.Sessions.Any(),
-        DeskAction.Performance => pointer != null,
+        DeskAction.Performance => pointer != null || screenPeers.Desktops.Any(),
         _ => false
     };
     void RecoverAll()
     {
         foreach (var session in ScreenSessions().ToArray()) session.StopAll();
         pointer?.Recover();
+        screenPointer?.Recover();
+        foreach (var c in screenPeers.Desktops) { c.Windows.RestoreAll(); c.Peer.Send(Kind.RecoverWindows,0); }
     }
     void RunAction(DeskAction action)
     {
@@ -369,7 +468,7 @@ sealed class DeskForm : Form
         if (action == DeskAction.Recover) { RecoverAll(); return; }
         if (!Enabled) return; // A local modal dialog already owns keyboard focus.
         if (action == DeskAction.Project) { ProjectScreen(); return; }
-        pointer!.BringPointerBack();
+        (pointer ?? screenPointer)?.BringPointerBack();
         if (action == DeskAction.History) { Show(); if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal; Activate(); history.Focus(); }
         else if (action == DeskAction.Files) files.PerformClick();
         else if (action == DeskAction.Performance) stats.PerformClick();
@@ -417,11 +516,11 @@ sealed class DeskForm : Form
     }
     void Buttons(bool busy)
     {
-        networkAccess.Enabled = listenToDesktop && !busy && !configuringNetwork;
-        computers.Enabled = side.Enabled = !busy;
-        editLayout.Visible = layout?.Editable == true;
-        side.Visible = connect.Visible = layout?.Editable != true;
-        connect.Enabled = !busy && computers.SelectedItem != null;
+        networkAccess.Enabled = listenToDesktop && !busy;
+        side.Enabled = !busy;
+        editLayout.Visible = pointerLayout != null || layout?.Editable == true;
+        side.Visible = layout?.Editable != true;
+        UpdateComputerSelection();
         if (nearby != null) nearby.Available = !busy;
         disconnect.Visible = disconnect.Enabled = busy;
         disconnect.Text = busy && peer == null ? "Cancel" : "Disconnect";
@@ -429,7 +528,6 @@ sealed class DeskForm : Form
         restore.Enabled = ActionEnabled(DeskAction.Recover);
         history.Enabled = active.HasFlag(Sharing.Clipboard);
         use.Enabled = history.Enabled && history.SelectedItem != null;
-        noComputers.Text = layout == null ? "No computers found yet." : $"{pairedName}\n{peer?.RemoteAddress}";
         noHistory.Visible = history.Items.Count == 0;
         history.Visible = history.Items.Count > 0;
         noHistory.Text = peer == null ? "Clipboard history appears after pairing." :
@@ -491,196 +589,34 @@ sealed class DeskForm : Form
         sharingState.Visible = true;
         Buttons(true);
     }
+    void UpdateComputerSelection()
+    {
+        var selected = computers.SelectedItem as ComputerRow;
+        bool busy = selected != null && screenPeers.Busy(selected.Address);
+        connect.Text = "Connect";
+        connect.Enabled = selected != null && screenPeers.Ready(selected.Address) && !busy;
+        connect.Visible = !busy;
+        disconnect.Visible = disconnect.Enabled = busy || peer != null;
+        disconnect.Text = selected != null && busy && screenPeers.Session(selected.Address) == null ? "Cancel" : "Disconnect";
+        if (peer == null) files.Enabled = FileRecipient?.Active.HasFlag(Sharing.Files) == true;
+        if (layout == null) arrangement.SetPeer(selected?.Nearby?.Name);
+    }
     void RefreshComputers()
     {
         if (closing) return;
-        var selection = (computers.SelectedItem as NearbyComputer)?.Id;
+        var rows = ComputerRow.List(nearby?.Computers ?? [], peer?.RemoteAddress, pairedName, screenPeers);
+        if (computers.Items.Cast<ComputerRow>().SequenceEqual(rows)) return;
+        var selection = (computers.SelectedItem as ComputerRow)?.Address;
         computers.BeginUpdate();
         computers.Items.Clear();
-        if (nearby != null)
-            foreach (var pc in nearby.Computers)
-            {
-                int index = computers.Items.Add(pc);
-                if (pc.Id == selection) computers.SelectedIndex = index;
-            }
+        computers.Items.AddRange(rows);
+        computers.SelectedIndex = Array.FindIndex(rows, row => row.Address.Equals(selection));
+        if (computers.SelectedIndex < 0 && rows.Length > 0) computers.SelectedIndex = 0;
         computers.EndUpdate();
         noComputers.Visible = computers.Items.Count == 0;
         computers.Visible = computers.Items.Count > 0;
     }
 
-    async Task ConfigureNetwork(bool edit)
-    {
-        if (configuringNetwork || pending != null || peer != null || closing) return;
-        configuringNetwork = true;
-        networkAccess.Enabled = false;
-        try
-        {
-            string program = PeerFirewall.ApplicationPath();
-            var rules = await Task.Run(PeerFirewall.Read);
-            if (closing) return;
-            var saved = PeerFirewall.LoadPeer();
-            var address = saved ?? rules.ExistingPeer(program) ?? await Task.Run(PeerFirewall.PreviousPeer);
-            if (closing) return;
-            if (edit || address == null)
-            {
-                networkPeer = address;
-                var local = await RefreshLocalAddress();
-                if (closing) return;
-                using var prompt = new PeerAddressDialog(address, local, settings);
-                DeskStyle.Apply(prompt, settings.Appearance);
-                if (prompt.ShowDialog(this) != DialogResult.OK)
-                {
-                    if (discoveryLifetime == null) Status("Choose Network access to set up the other computer.");
-                    return;
-                }
-                address = prompt.SelectedPeer!;
-            }
-            if (discoveryLifetime != null)
-            {
-                discoveryLifetime.Cancel();
-                await discoveryTask;
-                discoveryLifetime.Dispose();
-                discoveryLifetime = null;
-            }
-            if (closing) return;
-            networkPeer = address;
-            _ = RefreshLocalAddress();
-            if (!address.Equals(saved)) PeerFirewall.SavePeer(address);
-            Status("Checking Windows Firewall access for " + address + "…");
-            await PeerFirewall.EnsureAsync(program, address, rules);
-            if (closing) return;
-            discoveryLifetime = CancellationTokenSource.CreateLinkedTokenSource(formLifetime.Token);
-            discoveryTask = RunNearby(address, discoveryLifetime.Token);
-        }
-        catch (Exception ex) { Status($"{ex.Message} Choose Network access to retry."); }
-        finally
-        {
-            configuringNetwork = false;
-            if (!closing) Buttons(pending != null || peer != null);
-        }
-    }
-
-    async Task RunNearby(IPAddress address, CancellationToken stop)
-    {
-        while (!stop.IsCancellationRequested)
-        {
-            using var run = CancellationTokenSource.CreateLinkedTokenSource(stop);
-            try
-            {
-                using var listener = new TcpListener(IPAddress.Any, Invitation.Port);
-                listener.Start(4);
-                using var discovery = new NearbyComputers(deviceId, Environment.MachineName, address);
-                nearby = discovery;
-                discovery.Available = pending == null;
-                discovery.Changed += RefreshComputers;
-                discovery.ConnectBackRequested += pc => { if (pending == null) _ = Connect(pc, null, true); };
-                if (pending == null) Status("Select a nearby computer to connect. Open DeskPortal on both PCs.");
-                var advertise = discovery.Run(run.Token);
-                var accept = AcceptRequests(listener, address, run.Token);
-                await Task.WhenAny(advertise, accept);
-                run.Cancel();
-                await Task.WhenAll(advertise, accept);
-            }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
-            catch (Exception ex) { if (!closing && pending == null) Status($"Nearby discovery will retry. {ex.Message}"); }
-            finally { nearby = null; RefreshComputers(); }
-            try { await Task.Delay(4000, stop); } catch (OperationCanceledException) { return; }
-        }
-    }
-
-    async Task AcceptRequests(TcpListener listener, IPAddress address, CancellationToken stop)
-    {
-        while (true)
-        {
-            var socket = await listener.AcceptTcpClientAsync(stop);
-            if (!address.Equals(((IPEndPoint)socket.Client.RemoteEndPoint!).Address)) { socket.Dispose(); continue; }
-            if (attaching is { } links && links.Address.Equals(((IPEndPoint)socket.Client.RemoteEndPoint!).Address))
-            {
-                if (!links.Queue.Writer.TryWrite(socket)) socket.Dispose();
-                continue;
-            }
-            if (pending != null)
-            {
-                bool sameAddress = outgoing != null && ((IPEndPoint)socket.Client.RemoteEndPoint!).Address.Equals(outgoing.Address);
-                if (sameAddress && connectBack != null && connectBack.TrySetResult(socket)) continue;
-                // If both people select each other, keep the lower ID's outbound connection.
-                if (peer == null && !comparing && sameAddress && connectBack == null && deviceId.CompareTo(outgoing!.Id) > 0)
-                    Detach("Connecting…");
-                else { socket.Dispose(); continue; }
-            }
-            _ = Connect(null, socket);
-        }
-    }
-
-    async Task Connect(NearbyComputer? target, TcpClient? incoming, bool returningRequest = false)
-    {
-        if (pending != null || closing || configuringNetwork) { incoming?.Dispose(); return; }
-        var lifetime = new CancellationTokenSource();
-        pending = lifetime;
-        outgoing = target;
-        hosting = target != null && !returningRequest;
-        var token = lifetime.Token;
-        var socket = incoming ?? new TcpClient(AddressFamily.InterNetwork);
-        try
-        {
-            Buttons(true);
-            state.Text = target == null ? "Incoming connection…" : $"Connecting to {target.Name}…";
-            bool dialer = incoming == null;
-            if (target != null)
-            {
-                using var dial = CancellationTokenSource.CreateLinkedTokenSource(token);
-                dial.CancelAfter(TimeSpan.FromSeconds(returningRequest ? 6 : 2));
-                try { await socket.ConnectAsync(target.Address, Invitation.Port, dial.Token); }
-                catch (Exception ex) when (!token.IsCancellationRequested && !returningRequest && nearby != null &&
-                    ex is SocketException or OperationCanceledException)
-                {
-                    socket.Dispose();
-                    var discovery = nearby;
-                    var back = new TaskCompletionSource<TcpClient>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    connectBack = back;
-                    var request = (target.Id, Guid.NewGuid());
-                    discovery.ConnectBack = request;
-                    try { socket = await back.Task.WaitAsync(TimeSpan.FromSeconds(10), token); }
-                    catch (TimeoutException) { throw new TimeoutException("Neither computer could reach the other. Check the peer address in Network access on both PCs."); }
-                    finally
-                    {
-                        if (connectBack == back) connectBack = null;
-                        if (discovery.ConnectBack == request) discovery.ConnectBack = null;
-                    }
-                    dialer = false;
-                }
-            }
-            async Task<bool> Compare(string name, string code, CancellationToken wait)
-            {
-                comparing = true;
-                state.Text = $"Pairing with {name}";
-                Status("Compare the confirmation code on both computers.");
-                using var prompt = new PairingDialog(name, code);
-                bool accepted = await prompt.Ask(this, wait);
-                if (accepted && pending == lifetime) { pairedName = name; Status($"Waiting for {name} to confirm…"); }
-                return accepted;
-            }
-            var links = Channel.CreateBounded<TcpClient>(2);
-            if (!dialer) attaching = (((IPEndPoint)socket.Client.RemoteEndPoint!).Address, links);
-            Peer session;
-            try
-            {
-                session = await ConfirmedPairing.Pair(socket, dialer, deviceId, Environment.MachineName, target,
-                    Compare, token, dialer ? null : links.Reader.ReadAsync);
-            }
-            finally
-            {
-                if (attaching?.Queue == links) attaching = null;
-                links.Writer.TryComplete();
-                while (links.Reader.TryRead(out var unused)) unused.Dispose();
-            }
-            if (token.IsCancellationRequested) { session.Dispose(); return; }
-            await RunSession(session, token);
-            if (!token.IsCancellationRequested) Detach("The other PC disconnected.");
-        }
-        catch (Exception ex) { if (!token.IsCancellationRequested) Detach(ex is EndOfStreamException ? "The other PC disconnected." : ex.Message); }
-        finally { socket.Dispose(); lifetime.Dispose(); }
-    }
     internal async Task RunSession(Peer session, CancellationToken token)
     {
         peer = session;
@@ -689,7 +625,7 @@ sealed class DeskForm : Form
         var bounds = SystemInformation.VirtualScreen;
         localHello = new DeskHello(2, Environment.MachineName, bounds.Width, bounds.Height, side.SelectedIndex == 0, settings.Features,
             VideoCodec.VideoDecoderMask(), CaptionUpdates: true, LatencyProbe: true, ViewVisibility: true, Displays: DisplayInfo.Read(bounds),
-            LayoutNode: deviceId, Organizer: hosting, SavedLayout: pairedName == null ? null : ScreenPlan.Load(pairedName), MonitorProjection: true, WindowIcons: true);
+            LayoutNode: deviceId, Organizer: false, SavedLayout: pairedName == null ? null : ScreenPlan.Load(pairedName), MonitorProjection: true, WindowIcons: true);
         session.Send(Kind.Hello, localHello);
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var controls = new ControlDispatchWindow();
@@ -806,11 +742,11 @@ sealed class DeskForm : Form
             pairedName = hello.Name;
             layout = OpenLayout(hello);
             if (hello.MonitorProjection && hello.Displays != null)
-                primaryScreen = new(session, hello.Name, hello.Displays, this, monitorInput, Status, ScreensChanged);
+                primaryScreen = new(session, hello.Name, hello.Displays, this, monitorInput, Status, ScreensChanged,desktop:listenToDesktop ? desktop : null);
             side.SelectedIndex = layout.Right ? 0 : 1;
             arrangement.SetPeer(hello.Name);
             arrangement.SetLayout(layout);
-            windows = new WindowDesk(this, session, layout, Status);
+            windows = new WindowDesk(this, session, layout, Status,listenToDesktop ? desktop : null);
             performance = new(session, windows, hello.Name);
             performance.Start();
             performanceForm?.Render(performance);
@@ -874,27 +810,9 @@ sealed class DeskForm : Form
             case Kind.RecoverWindows: pointer.Reclaim(); edgeFiles?.Reset(); windows.RestoreAll(); break;
             case Kind.FileDropQuery: edgeFiles?.Query(p.Read<DropQuery>()); break;
             case Kind.FileDropReply: edgeFiles?.Reply(p.Read<DropReply>()); break;
-            case Kind.Window: windows.Place(p.Read<ViewInfo>()); break;
-            case Kind.WindowIcon:
-                if (session.WindowIcons && p.Data.Length <= 2 * StreamAppIcon.Bytes)
-                    windows.SetIcon(p.Read<WindowIcon>());
-                break;
-            case Kind.WindowCaption: windows.UpdateCaption(p.Read<WindowCaption>()); break;
-            case Kind.ResizeWindow: windows.ResizeSource(p.Read<WindowSize>()); break;
-            case Kind.WindowResized: windows.Resized(p.Read<WindowSize>()); break;
-            case Kind.WindowPlaced: windows.Ready(p.Read<Guid>()); break;
-            case Kind.EndWindow: windows.End(p.Read<Guid>()); break;
-            case Kind.ViewCommand: windows.ChangeView(p.Read<ViewCommand>()); break;
-            case Kind.ViewVisibility: windows.SetViewVisible(p.Read<ViewVisibility>()); break;
-            case Kind.HomePreview: windows.HomePreview(p.Read<ViewInfo>()); break;
-            case Kind.ClearHomePreview: windows.ClearPreview(p.Read<Guid>()); break;
-            case Kind.ReturnWindow:
-                var r = p.Read<ReturnInfo>();
-                windows.Restore(r.Id, r.X == int.MinValue ? null : layout.FromWire(new(r.X, r.Y)));
-                break;
             case Kind.Clip: clipboard.Receive(clip ?? p.Read<Clip>()); break;
             case Kind.FileStart: case Kind.FileChunk: case Kind.FileEnd: case Kind.FileCancel: clipboard.FilePacket(p); break;
-            default: throw new InvalidDataException("Unexpected peer message.");
+            default: ComputerSession.DispatchWindow(session,windows,layout,p); break;
         }
     }
     static Sharing PolicyMask(Peer session, Kind kind)
@@ -907,7 +825,7 @@ sealed class DeskForm : Form
         var local = localHello!;
         var bounds = SystemInformation.VirtualScreen;
         var size = new Size(remote.Width,remote.Height);
-        if (remote.Displays == null) return new(bounds,size,hosting ? local.PeerRight : !remote.PeerRight);
+        if (remote.Displays == null) return new(bounds,size,!remote.PeerRight);
         if (remote.LayoutNode == Guid.Empty || remote.LayoutNode == deviceId ||
             !DisplayInfo.Valid(remote.Displays,size) || !DisplayInfo.Valid(local.Displays,bounds.Size))
             throw new InvalidDataException("Invalid display inventory.");
@@ -923,6 +841,24 @@ sealed class DeskForm : Form
     }
     void EditLayout()
     {
+        if (pointerLayout is { } extended)
+        {
+            using var all = new LayoutEditor(extended.Map,pairedName ?? "",settings.Appearance,extended.Labels);
+            if (all.ShowDialog(this) != DialogResult.OK) return;
+            if (extended != pointerLayout) { Status("Paired screens changed. Reopen the layout editor."); return; }
+            var selected = extended.Group ? all.Selection with { GroupVersion = layoutVersion + 1, GroupAuthor = deviceId } : all.Selection;
+            (pointer ?? screenPointer)?.Reclaim();
+            if (listenToDesktop)
+                try { selected.Save(extended.StorageKey); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Status($"Could not save the screen layout. {e.Message}"); return; }
+            var pairPlan = extended.ForPrimary(selected);
+            if (layout?.Editable == true && layout.Validate(pairPlan,out _) == null) ShareLayout(pairPlan);
+            pointerLayout?.Map.Apply(selected);
+            if (pointerLayout is { Group:true } group) { group.UpdateComputers(); SendGroupLayout(group); }
+            arrangement.SetLayout(pointerLayout?.Map ?? layout,pointerLayout?.Labels);
+            Status("Screen layout updated.");
+            return;
+        }
         if (layout is not { Editable: true } map || pairedName == null) return;
         long openedAt = layoutRevision;
         using var editor = new LayoutEditor(map,pairedName,settings.Appearance);
@@ -941,7 +877,7 @@ sealed class DeskForm : Form
         if (layout!.Validate(plan,out _) is { } error) throw new InvalidDataException(error);
         pointer?.Reclaim(); windows?.CancelDrag(); edgeFiles?.CancelSharing();
         layout.Apply(plan); layoutRevision = revision; lastLayoutFromLeader = fromLeader;
-        arrangement.SetLayout(layout);
+        RefreshPointerLayout();
         Status("Screen layout updated.");
         if (listenToDesktop)
             try { plan.Save(pairedName!); }
@@ -951,7 +887,9 @@ sealed class DeskForm : Form
     void RefreshHistory()
     {
         history.BeginUpdate(); history.Items.Clear();
-        if (clipboard != null) history.Items.AddRange(clipboard.History.Cast<object>().ToArray());
+        var items = ClipboardPeers.SelectMany(c => c.Clipboard.History).Concat(clipboard?.History ?? [])
+            .DistinctBy(i => i.Clip.Id).OrderByDescending(i => i.Clip.Clock).ThenByDescending(i => i.Clip.Id).Take(20).ToArray();
+        history.Items.AddRange(items);
         if (history.Items.Count > 0) history.SelectedIndex = 0;
         history.EndUpdate();
         noHistory.Visible = history.Items.Count == 0;
@@ -960,9 +898,6 @@ sealed class DeskForm : Form
     void Detach(string reason)
     {
         SetInputThreadPriority(false);
-        pending?.Cancel(); pending = null; outgoing = null; comparing = false; connectBack = null;
-        attaching = null;
-        if (nearby != null) nearby.ConnectBack = null;
         observe.Stop();
         performanceTimer.Stop(); performance?.Dispose(); performance = null;
         if (!closing) performanceForm?.Render(null);
@@ -978,7 +913,6 @@ sealed class DeskForm : Form
         peer?.Dispose(); peer = null; layout = null;
         pairedName = null; localHello = null; layoutRevision = 0; lastLayoutFromLeader = false;
         arrangement.SetLayout(null);
-        arrangement.SetPeer((computers.SelectedItem as NearbyComputer)?.Name);
         remoteFeatures = active = Sharing.None;
         sharingState.Visible = false;
         streamState.Visible = false;

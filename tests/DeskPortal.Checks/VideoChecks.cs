@@ -2,6 +2,15 @@ namespace DeskLink;
 
 static class VideoChecks
 {
+    static byte[] FirstPacket(VideoWriter writer,StreamOptions options,nint pixels,int w,int h,int stride)
+    {
+        for (int i=0;i<60;i++)
+        {
+            var packet = writer.Encode(options,pixels,w,h,stride,repeat:i!=0);
+            if (packet.Length != 0) return packet;
+        }
+        throw new IOException("The encoder returned no output after 60 input frames.");
+    }
     public static unsafe int Benchmark()
     {
         try
@@ -26,7 +35,7 @@ static class VideoChecks
                 fixed (byte* data = pixels)
                 {
                     if (gpu) VideoCodec.UploadBenchmarkSurface(surface.Texture, (nint)data, size.Width * 4);
-                    var packet = writer.Encode(new(FrameRate: size.Fps, Mbps: size.Mbps), gpu ? surface.Texture : (nint)data,
+                    var packet = FirstPacket(writer,new(FrameRate: size.Fps, Mbps: size.Mbps), gpu ? surface.Texture : (nint)data,
                         size.Width, size.Height, gpu ? 0 : size.Width * 4);
                     using var image = reader.Read(packet, 0);
                     if (image.Size != new Size(size.Width, size.Height) || !writer.Description.Contains($"({winner.Name})"))
@@ -55,17 +64,19 @@ static class VideoChecks
                 {
                     var random = new Random(420);
                     var settings = new StreamOptions(codec, fps, Mbps: target);
-                    long bytes = 0;
+                    long bytes = 0; int packets = 0;
                     for (int i = 0; i < samples; ++i)
                     {
                         random.NextBytes(pixels);
                         byte[] packet;
                         fixed (byte* raw = pixels) packet = writer.Encode(settings, (nint)raw, width, height, width * 4);
-                        if (packet[2] != (i == 0 ? 1 : 0) || packet[1] != (byte)codec) throw new Exception("Unexpected video stream boundary.");
+                        if (packet.Length == 0) continue;
+                        if (packet[2] != (packets++ == 0 ? 1 : 0) || packet[1] != (byte)codec) throw new Exception("Unexpected video stream boundary.");
                         using var decoded = reader.Read(packet, 0);
                         if (decoded.Size != new Size(width, height)) throw new Exception("Wrong decoded frame size.");
                         if (i >= 15) bytes += packet.Length;
                     }
+                    if (packets < 2 || bytes == 0) throw new Exception("The encoder stopped producing output.");
                     double measured = bytes * 8d * fps / (samples - 15) / 1e6;
                     if (previous > 0 && measured < previous * 2) throw new Exception("The encoder did not respond to the bitrate change.");
                     Console.WriteLine($"PASS  {writer.Description} · measured {measured:F2} Mbps on the same changing test pattern.");
@@ -75,7 +86,7 @@ static class VideoChecks
             using var fallback = new VideoWriter(1 << (int)FrameCodec.H264);
             fixed (byte* raw = pixels)
             {
-                var packet = fallback.Encode(new(), (nint)raw, width, height, width * 4);
+                var packet = FirstPacket(fallback,new(), (nint)raw, width, height, width * 4);
                 if (packet[1] != (byte)FrameCodec.H264) throw new Exception("Auto ignored the peer decoder list.");
             }
             Console.WriteLine("PASS  Auto selected H.264 for a peer advertising only H.264.");
@@ -109,6 +120,7 @@ static class VideoChecks
                     for (int i = 0; i < 24; i++)
                     {
                         byte[] packet = encode((nint)raw);
+                        if (packet.Length == 0) continue;
                         if (packet[3] != 2) throw new Exception($"{path}: the frame did not carry its picture size.");
                         if (i == 7)
                         {

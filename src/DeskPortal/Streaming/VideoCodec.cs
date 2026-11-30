@@ -50,8 +50,13 @@ static class VideoCodec
     public static int OpenEncoder(string name, int w, int h, int fps, int mbps, bool pad, nint texture, out nint encoder) =>
         texture != 0 ? OpenTextureEncoder(name, w, h, fps, mbps, pad ? 1 : 0, texture, out encoder)
             : OpenVideoEncoder(name, w, h, fps, mbps, pad ? 1 : 0, out encoder);
-    public static int EncodeFrame(nint encoder, nint source, int w, int h, int stride, out nint data, out int length) =>
-        stride == 0 ? EncodeTexture(encoder, source, out data, out length) : EncodeVideo(encoder, source, w, h, stride, out data, out length);
+    [DllImport("DeskCapture.dll")] static extern void BeginVideoPicture(nint encoder);
+    public const int NoPacket = 1, OlderPacket = 2;
+    public static int EncodeFrame(nint encoder, nint source, int w, int h, int stride, out nint data, out int length, bool repeat = false)
+    {
+        if (!repeat) BeginVideoPicture(encoder);
+        return stride == 0 ? EncodeTexture(encoder, source, out data, out length) : EncodeVideo(encoder, source, w, h, stride, out data, out length);
+    }
     [DllImport("DeskCapture.dll")] internal static extern int OpenVideoDecoder(FrameCodec codec, int hardware, out nint decoder);
     [DllImport("DeskCapture.dll", EntryPoint = "DecodeVideoFrame")] internal static extern unsafe int DecodeVideo(nint decoder, byte* packet, int length, nint window, int contentW, int contentH, out nint pixels, out int w, out int h, out int stride);
     [DllImport("DeskCapture.dll")] internal static extern void LastDecodeTimes(nint decoder, out long decodeUs, out long colorUs, out long presentUs);
@@ -95,6 +100,8 @@ sealed class VideoWriter(int peerDecoders) : IDisposable
     Task<Opening?>? opening;
     public string Description { get; private set; } = "";
     public long SetupTicks { get; private set; }
+    bool firstPacket;
+    public bool NeedsMoreInput { get; private set; }
 
     IEnumerable<EncoderChoice> Choices(StreamOptions settings, bool gpu, IEnumerable<EncoderChoice> ranked)
     {
@@ -130,7 +137,7 @@ sealed class VideoWriter(int peerDecoders) : IDisposable
         });
     }
 
-    public byte[] Encode(StreamOptions settings, nint pixels, int w, int h, int stride)
+    public byte[] Encode(StreamOptions settings, nint pixels, int w, int h, int stride, bool repeat = false)
     {
         long start = Stopwatch.GetTimestamp();
         SetupTicks = 0;
@@ -148,6 +155,7 @@ sealed class VideoWriter(int peerDecoders) : IDisposable
         }
         nint packet = 0;
         int length = 0;
+        int result = 0;
         if (restart)
         {
             if (encoder != 0) VideoCodec.CloseVideo(encoder);
@@ -180,6 +188,8 @@ sealed class VideoWriter(int peerDecoders) : IDisposable
                     if (rc >= 0)
                     {
                         SetupTicks = setup;
+                        firstPacket = true;
+                        result = rc;
                         encoder = candidate; actual = choice;
                         Description = $"{VideoCodec.Name(choice.Codec)} ({choice.Name}) · {(gpu ? "GPU texture" : "CPU pixels")} · {settings.Mbps} Mbps target · {settings.FrameRate} fps cap";
                         break;
@@ -194,10 +204,14 @@ sealed class VideoWriter(int peerDecoders) : IDisposable
         }
         else
         {
-            int rc = VideoCodec.EncodeFrame(encoder, pixels, w, h, stride, out packet, out length);
-            if (rc < 0) throw new IOException($"Video encoding failed. {VideoCodec.Error(rc)}");
+            result = VideoCodec.EncodeFrame(encoder, pixels, w, h, stride, out packet, out length, repeat);
+            if (result < 0) throw new IOException($"Video encoding failed. {VideoCodec.Error(result)}");
         }
-        return CopyPacket(packet, length, actual.Codec, restart, pad ? new Size(w, h) : Size.Empty);
+        NeedsMoreInput = result is VideoCodec.NoPacket or VideoCodec.OlderPacket;
+        if (result == VideoCodec.NoPacket) return [];
+        var output = CopyPacket(packet, length, actual.Codec, firstPacket, pad ? new Size(w, h) : Size.Empty);
+        firstPacket = false;
+        return output;
     }
     // The peer crops a padded frame to the picture size carried in its header.
     bool pad => (peerDecoders & VideoCodec.PaddedFrames) != 0;

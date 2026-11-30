@@ -70,7 +70,9 @@ static class ConfirmedPairing
             uint number = BinaryPrimitives.ReadUInt32BigEndian(comparison) % 1_000_000;
             deadline.CancelAfter(TimeSpan.FromSeconds(90));
             await Decide(tls, confirm, otherName, number.ToString("D6", CultureInfo.InvariantCulture), token);
-            return split ? await SessionLinks.Open(socket, tls, cert, acceptLink, token) : new Peer(socket, tls);
+            var peer = split ? await SessionLinks.Open(socket, tls, cert, acceptLink, token) : new Peer(socket, tls);
+            peer.ConfirmedDevice = otherId;
+            return peer;
         }
         catch (Exception error)
         {

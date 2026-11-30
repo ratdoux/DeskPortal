@@ -1,6 +1,6 @@
 namespace DeskLink;
 
-sealed record MonitorRequest(Guid Id, string Display);
+sealed record MonitorRequest(Guid Id, string Display, bool PointerOnly = false);
 sealed record MonitorChoice(MonitorSession Session, DisplayInfo Monitor, int Number)
 {
     public override string ToString() => $"{Session.Name} ({Session.Address})   ·   Display {Number}   ·   {Monitor.Bounds.Width} × {Monitor.Bounds.Height}{(Monitor.Primary ? "   ·   Primary" : "")}";
@@ -8,13 +8,13 @@ sealed record MonitorChoice(MonitorSession Session, DisplayInfo Monitor, int Num
 
 // One instance belongs to one confirmed TLS session. IDs and permissions never cross peers.
 sealed class MonitorSession(Peer peer, string name, DisplayInfo[] displays, Control owner, MonitorInput input,
-    Action<string> status, Action changed) : IDisposable
+    Action<string> status, Action changed, bool pointerOnly = false, DesktopAvailability? desktop = null) : IDisposable
 {
     sealed record View(string Display, StreamWindow Window, ReceivedVideo Video);
-    sealed class Source(string display, CaptureStream capture, Rectangle bounds)
+    sealed class Source(string display, CaptureStream? capture, Rectangle bounds)
     {
         public string Display = display;
-        public CaptureStream Capture = capture;
+        public CaptureStream? Capture = capture;
         public Rectangle Bounds = bounds;
         public MonitorInput.Controller? Controller;
         public CancellationTokenRegistration Disconnect;
@@ -24,10 +24,19 @@ sealed class MonitorSession(Peer peer, string name, DisplayInfo[] displays, Cont
     Sharing permissions;
     StreamOptions options = new();
     bool closed;
+    Guid edgeId;
+    string? edgeDisplay;
+    bool ownsEdgeId;
+    public Action? PointerStopped { get; set; }
     public string Name => name;
+    public ComputerSession? Desktop { get; set; }
+    public Guid Node { get; set; }
+    public IEnumerable<MonitorChoice> Inventory => displays.Select((d,i) => new MonitorChoice(this,d,i+1));
     public System.Net.IPAddress? Address => peer.RemoteAddress;
     public bool Available => !closed && permissions.HasFlag(Sharing.Windows);
-    public int Sending => sources.Count;
+    public int Sending => sources.Values.Count(s => s.Capture != null);
+    public bool CanPoint => !closed && permissions.HasFlag(Sharing.Mouse) && (pointerOnly || Available);
+    public IEnumerable<MonitorChoice> PointerDisplays => CanPoint ? displays.Select((d,i) => new MonitorChoice(this,d,i+1)) : [];
     public IEnumerable<MonitorChoice> Choices => Available ? displays.Select((d, i) => new MonitorChoice(this, d, i + 1)) : [];
     public static bool Handles(Kind kind) => kind is Kind.MonitorRequest or Kind.MonitorClose or Kind.MonitorFrame or
         Kind.MonitorInput or Kind.MonitorRelease or Kind.MonitorVisibility;
@@ -35,12 +44,41 @@ sealed class MonitorSession(Peer peer, string name, DisplayInfo[] displays, Cont
     public void Configure(Sharing features, StreamOptions stream)
     {
         permissions = features; options = stream;
-        if (!Available) StopAll();
-        foreach (var source in sources.Values)
+        if (!CanPoint) EndPointer();
+        if (!Available) foreach (var id in views.Keys.ToArray()) Close(id, true);
+        foreach (var (id, source) in sources.ToArray())
         {
-            source.Capture.Options = stream;
+            if (source.Capture == null ? !CanPoint : !Available) { Close(id, true); continue; }
+            if (source.Capture != null) source.Capture.Options = stream;
             if (!features.HasFlag(Sharing.Mouse)) Revoke(source);
         }
+    }
+    public void PointAt(DisplayInfo display, Point offset, int message, int data, int modifiers = 0)
+    {
+        if (!CanPoint) return;
+        if (edgeDisplay != display.Id)
+        {
+            EndPointer();
+            edgeDisplay = display.Id;
+            edgeId = views.FirstOrDefault(v => v.Value.Display == display.Id).Key;
+            ownsEdgeId = edgeId == Guid.Empty;
+            if (ownsEdgeId)
+            {
+                edgeId = Guid.NewGuid();
+                peer.Send(Kind.MonitorRequest, new MonitorRequest(edgeId, display.Id, PointerOnly: pointerOnly));
+                // Older peers implement monitor input through a projection. Pause its video immediately.
+                if (!pointerOnly) peer.Send(Kind.MonitorVisibility, new ViewVisibility(edgeId, false));
+            }
+        }
+        static int Fraction(int p, int span) => span <= 1 ? 0 : (int)(65535L * Math.Clamp(p, 0, span - 1) / (span - 1));
+        peer.Send(Kind.MonitorInput, new WindowEvent(edgeId, message, Fraction(offset.X,display.Bounds.Width),
+            Fraction(offset.Y,display.Bounds.Height), data, modifiers));
+    }
+    public void EndPointer()
+    {
+        if (edgeId == Guid.Empty) return;
+        peer.Send(ownsEdgeId ? Kind.MonitorClose : Kind.MonitorRelease, edgeId);
+        edgeId = Guid.Empty; edgeDisplay = null; ownsEdgeId = false;
     }
     public void Open(DisplayInfo display, Rectangle work)
     {
@@ -51,6 +89,7 @@ sealed class MonitorSession(Peer peer, string name, DisplayInfo[] displays, Cont
             existing.Window.Activate(); return;
         }
         if (views.Count >= 8) { status("Close a projection before opening another."); return; }
+        if (edgeDisplay == display.Id) EndPointer();
         Guid id = Guid.NewGuid();
         var info = new ViewInfo(id, $"{name} · Display {Array.IndexOf(displays, display) + 1}", 0, 0, display.Bounds.Width, display.Bounds.Height, Resizable: true);
         var view = new StreamWindow(peer, info, _ => Close(id, true), status, monitor: true);
@@ -67,9 +106,15 @@ sealed class MonitorSession(Peer peer, string name, DisplayInfo[] displays, Cont
         if (request.Id == Guid.Empty || sources.ContainsKey(request.Id) || views.ContainsKey(request.Id))
             throw new InvalidDataException("Duplicate projection ID.");
         var screen = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == request.Display);
-        if (!Available || screen == null || sources.Count >= 8 || sources.Values.Any(s => s.Display == request.Display))
+        if ((request.PointerOnly ? !permissions.HasFlag(Sharing.Mouse) : !Available) || screen == null || sources.Count >= 9 ||
+            sources.Values.Any(s => s.Display == request.Display && (s.Capture == null) == request.PointerOnly))
         { peer.Send(Kind.MonitorClose, request.Id); return; }
         var bounds = screen.Bounds;
+        if (request.PointerOnly)
+        {
+            sources.Add(request.Id, new(screen.DeviceName, null, bounds));
+            return;
+        }
         var handle = Win.MonitorFromPoint(bounds.Location, 0);
         if (handle == 0) { peer.Send(Kind.MonitorClose, request.Id); return; }
         var capture = new CaptureStream(handle, (bytes, token) => peer.Frame(request.Id, bytes, token, monitor: true),
@@ -90,7 +135,7 @@ sealed class MonitorSession(Peer peer, string name, DisplayInfo[] displays, Cont
             case Kind.MonitorClose: Close(packet.Read<Guid>(), false); break;
             case Kind.MonitorVisibility:
                 var visibility = packet.Read<ViewVisibility>();
-                if (sources.TryGetValue(visibility.Id, out var source)) source.Capture.Paused = !visibility.Visible;
+                if (sources.TryGetValue(visibility.Id, out var source) && source.Capture != null) source.Capture.Paused = !visibility.Visible;
                 break;
             case Kind.MonitorRelease:
                 controls.TrackingOwnPress = false;
@@ -98,8 +143,10 @@ sealed class MonitorSession(Peer peer, string name, DisplayInfo[] displays, Cont
                 break;
             case Kind.MonitorInput:
                 var e = packet.Read<WindowEvent>();
-                if (Available && permissions.HasFlag(Sharing.Mouse) && sources.TryGetValue(e.Id, out var target))
+                if (permissions.HasFlag(Sharing.Mouse) && sources.TryGetValue(e.Id, out var target) && (target.Capture == null || Available))
                 {
+                    desktop?.RemoteActivity();
+                    if (desktop?.Blocked == true) break;
                     if (e.Message == Win.LeftDown)
                         controls.TrackingOwnPress = controls.OwnsWindowAt(MonitorGeometry.ToDesktop(target.Bounds, e.X, e.Y));
                     else if (e.Message == Win.LeftUp) controls.TrackingOwnPress = false;
@@ -137,19 +184,25 @@ sealed class MonitorSession(Peer peer, string name, DisplayInfo[] displays, Cont
     }
     void Close(Guid id, bool notify)
     {
+        if (edgeId == id)
+        {
+            edgeId = Guid.Empty; edgeDisplay = null; ownsEdgeId = false;
+            PointerStopped?.Invoke();
+        }
         if (sources.Remove(id, out var source))
-        { Revoke(source); source.Capture.Dispose(); changed(); }
+        { Revoke(source); source.Capture?.Dispose(); if (source.Capture != null) changed(); }
         else if (views.Remove(id, out var view)) { view.Window.End(); view.Video.Dispose(); }
         else return;
         if (notify) peer.Send(Kind.MonitorClose, id);
     }
     public void StopAll()
     {
+        EndPointer();
         foreach (var id in sources.Keys.Concat(views.Keys).ToArray()) Close(id, !closed);
     }
     public void StopSending()
     {
-        foreach (var id in sources.Keys.ToArray()) Close(id, true);
+        foreach (var (id, source) in sources.ToArray()) if (source.Capture != null) Close(id, true);
     }
-    public void Dispose() { closed = true; StopAll(); }
+    public void Dispose() { closed = true; StopAll(); Desktop?.Dispose(); Desktop = null; }
 }

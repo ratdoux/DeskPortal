@@ -148,13 +148,13 @@ static class EncoderBenchmarks
                         if (texture != 0) { VideoCodec.UploadBenchmarkSurface(texture, source, stride); source = texture; }
                         long begin = Stopwatch.GetTimestamp();
                         rc = VideoCodec.EncodeFrame(encoder, source, size.Width, size.Height, texture == 0 ? stride : 0, out var packet, out var length);
-                        if (rc < 0) break;
+                        if (rc != 0) break;
                         VideoWriter.CopyPacket(packet, length, candidate.Codec, i == 0);
                         double elapsed = Stopwatch.GetElapsedTime(begin).TotalMilliseconds;
                         if (i == 0) first = elapsed;
                         if (i >= Warmup) times[i - Warmup] = elapsed;
                     }
-                    if (rc < 0) { report?.Invoke($"{candidate.Name} produced no immediate packet ({VideoCodec.Error(rc)})"); continue; }
+                    if (rc != 0) { report?.Invoke($"{candidate.Name} produced no immediate current packet ({rc})"); continue; }
                     Array.Sort(times);
                     results.Add(new(candidate, openMs, first, (times[Samples / 2 - 1] + times[Samples / 2]) / 2, times[(int)Math.Ceiling(.95 * Samples) - 1]));
                 }
